@@ -411,6 +411,20 @@ impl LeaseStore {
         }
         before.saturating_sub(guard.leases.len())
     }
+
+    /// Immediately revokes all active leases matching `predicate`. Returns the number revoked.
+    #[must_use]
+    pub fn revoke_matching<F>(&self, mut predicate: F) -> usize
+    where
+        F: FnMut(&ApprovalLease) -> bool,
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        let before = guard.leases.len();
+        guard.leases.retain(|lease| !predicate(lease));
+        before.saturating_sub(guard.leases.len())
+    }
 }
 
 /// Collects every JSON number in `args` by pointer, or `None` if one is not exactly representable.

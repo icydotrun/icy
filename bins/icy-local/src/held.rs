@@ -602,9 +602,9 @@ pub(crate) async fn status(
     stage_id: Uuid,
     now: DateTime<Utc>,
 ) -> LocalResult<Option<(HeldActionRecord, HeldActionStatus)>> {
-    let (Some(record), Some(held)) = (
+    let (Some(record), Some(staged_status)) = (
         store.held_action(stage_id).await?,
-        store.get_staged_action(stage_id).await?,
+        store.staged_action_status(stage_id).await?,
     ) else {
         return Ok(None);
     };
@@ -621,7 +621,7 @@ pub(crate) async fn status(
             Some(CallOutcome::Unknown) | None => HeldActionStatus::Unknown,
         }
     } else {
-        match (held.status, record.approved) {
+        match (staged_status, record.approved) {
             // Approved, then stopped by a freeze.
             (StagedActionStatus::RejectedByUser, Some(true)) => HeldActionStatus::NotSent,
             (StagedActionStatus::RejectedByUser, _) | (_, Some(false)) => {

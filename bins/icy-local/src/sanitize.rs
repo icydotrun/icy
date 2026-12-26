@@ -807,6 +807,7 @@ pub fn allowlist_reason_code(raw: &str) -> &'static str {
         "stage_redaction_error" => "stage_redaction_error",
         "owner_approved" => "owner_approved",
         "owner_denied" => "owner_denied",
+        "recipient_erased" => "recipient_erased",
         "approval_lease_matched" => "approval_lease_matched",
         "approval_lease_registered" => "approval_lease_registered",
         "ask_timeout_staged" => "ask_timeout_staged",

@@ -562,12 +562,33 @@ impl SqliteStore {
         }
         Ok(out)
     }
+    /// Returns only the [`StagedActionStatus`] for `stage_id` without deserializing
+    /// `canonical_call_json`, allowing status queries to inspect erased staged actions cleanly.
+    pub async fn staged_action_status(
+        &self,
+        stage_id: Uuid,
+    ) -> Result<Option<StagedActionStatus>, StoreError> {
+        let status_raw: Option<String> =
+            sqlx::query_scalar("SELECT status FROM staged_actions WHERE stage_id = ?1")
+                .bind(stage_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        status_raw
+            .as_deref()
+            .map(|raw| raw.parse().map_err(|e: String| StoreError::CorruptData(e)))
+            .transpose()
+    }
 }
 
 fn decode_staged_action_row(row: &sqlx::sqlite::SqliteRow) -> Result<StagedAction, StoreError> {
     let stage_id_raw: String = row.try_get("stage_id")?;
     let call_id_raw: String = row.try_get("call_id")?;
     let canonical_call_json: String = row.try_get("canonical_call_json")?;
+    if canonical_call_json == crate::erasure::ERASED_STAGED_CALL_JSON {
+        return Err(StoreError::InvalidInput(format!(
+            "staged action {stage_id_raw} was erased and expired"
+        )));
+    }
     let body_hex: String = row.try_get("body_sha256")?;
     let status_raw: String = row.try_get("status")?;
     let staged_at_raw: String = row.try_get("staged_at")?;

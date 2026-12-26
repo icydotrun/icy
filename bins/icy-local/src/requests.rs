@@ -134,18 +134,20 @@ pub(crate) async fn record(
                 status
             }
         } else {
-            match store.get_staged_action(stage_id).await? {
-                Some(a) if a.status == StagedActionStatus::Pending => {
-                    if a.staged_at + Duration::hours(STAGED_ACTION_TTL_HOURS) <= Utc::now() {
+            // Reads the status alone first: an erased action has nothing else left to read.
+            match store.staged_action_status(stage_id).await? {
+                Some(StagedActionStatus::Pending) => {
+                    let expired = store.get_staged_action(stage_id).await?.is_none_or(|a| {
+                        a.staged_at + Duration::hours(STAGED_ACTION_TTL_HOURS) <= Utc::now()
+                    });
+                    if expired {
                         HeldActionStatus::Expired
                     } else {
                         HeldActionStatus::Waiting
                     }
                 }
-                Some(a) if a.status == StagedActionStatus::RejectedByUser => {
-                    HeldActionStatus::Rejected
-                }
-                Some(a) if a.status == StagedActionStatus::Expired => HeldActionStatus::Expired,
+                Some(StagedActionStatus::RejectedByUser) => HeldActionStatus::Rejected,
+                Some(StagedActionStatus::Expired) => HeldActionStatus::Expired,
                 _ => HeldActionStatus::NotSent,
             }
         }

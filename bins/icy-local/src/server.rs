@@ -264,6 +264,17 @@ pub struct AdminFreezeRequest {
 /// Stands for every caller when no agent tokens are set up. Not a valid agent id, so it can't clash.
 const NO_TOKEN_AGENT_KEY: &str = "(no agent tokens)";
 
+/// Request payload for `POST /admin/erase-recipient` (and alias `POST /admin/erase`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminEraseRequest {
+    /// Recipient email address to erase.
+    pub recipient: String,
+    /// When `true`, returns exact per-table counts without mutating data or appending `erasure_log`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
 /// Request payload for `POST /admin/labels/clear`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -354,6 +365,12 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
         .route("/admin/labels/clear", post(handle_admin_labels_clear))
         .route("/admin/pins/refresh", post(handle_admin_pins_refresh))
         .route("/admin/pins/verify", post(handle_admin_pins_verify))
+        .route("/admin/erase-recipient", post(handle_admin_erase))
+        .route("/admin/erase", post(handle_admin_erase))
+        .route(
+            "/admin/erasure-log/verify",
+            get(handle_admin_erasure_log_verify),
+        )
         .route(
             "/admin/staged/{stage_id}/release",
             post(handle_admin_staged_release),
@@ -1390,6 +1407,67 @@ async fn handle_admin_pins_verify(
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
+    }
+}
+
+async fn handle_admin_erase(
+    State(state): State<ServerState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<AdminEraseRequest>,
+) -> Response {
+    if let Some(resp) = enforce_admin_auth(&state, &extensions, &headers) {
+        return resp;
+    }
+    if let Err(err) = icy_store_sqlite::normalize_recipient_email(&req.recipient) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    match state
+        .gateway
+        .erase_recipient(&req.recipient, req.dry_run, "owner:admin_api")
+        .await
+    {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "recipient erasure failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "recipient erasure failed" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_admin_erasure_log_verify(
+    State(state): State<ServerState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = enforce_admin_auth(&state, &extensions, &headers) {
+        return resp;
+    }
+    match state.gateway.store().verify_erasure_log().await {
+        Ok(report) => {
+            let status = if report.valid {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            (status, Json(report)).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "erasure log verification failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "erasure log verification failed" })),
+            )
+                .into_response()
+        }
     }
 }
 

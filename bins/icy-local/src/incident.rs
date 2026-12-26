@@ -689,8 +689,13 @@ fn project_event_meta(
                 }
             },
             // Known sensitive keys written by gateway.rs intentionally redacted/omitted here
-            // (already projected on ExportedAuditRow as approved/approver_hmac/canary_tripped).
-            "approved_by" | "canary_tripped" => {}
+            // (already projected on ExportedAuditRow as approved/approver_hmac/canary_tripped, or
+            // local audit-hmac.key recipient hashes kept strictly inside icy.db).
+            "approved_by"
+            | "canary_tripped"
+            | "target_hmacs"
+            | "primary_target_hmac"
+            | "target_hmac" => {}
             // Any unknown key (plus any nested keys inside it) is silently dropped & counted.
             // Dropped key names are NEVER stored, printed, or logged.
             _ => {

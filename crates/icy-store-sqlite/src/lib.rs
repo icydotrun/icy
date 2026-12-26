@@ -15,6 +15,7 @@
 mod audit;
 mod canary;
 mod codec;
+mod erasure;
 mod error;
 mod events;
 mod hardening;
@@ -45,6 +46,18 @@ use sqlx::{ConnectOptions, Connection, SqlitePool};
 
 pub use crate::audit::{DryRunHit, DryRunImpactRow, RecentRunSummary};
 pub use crate::canary::{CanaryTokenRecord, VALID_CANARY_KINDS};
+pub use crate::erasure::{
+    AuditHmacKey, ERASED_MARKER, ERASED_STAGED_CALL_JSON, ERASURE_LEDGER_FILENAME,
+    ErasureChainVerification, ErasureLedgerHandle, ErasureLogEntry, ErasureOptions, ErasureReport,
+    GENESIS_PREV_HASH, compute_erasure_row_hash, contains_email_case_insensitive,
+    contains_email_in_json, erasure_ledger_path, extract_normalized_emails,
+    extract_normalized_emails_from_json, has_symbol_prefixed_email_address,
+    has_truncated_local_tail, mask_email_address, mask_emails_in_json_value, mask_emails_in_str,
+    mask_straddling_emails_at_char_limit, normalize_recipient_email,
+    open_erasure_ledger_for_append, read_erased_recipient_ledger, record_erased_recipient_ledger,
+    replace_email_case_insensitive, replace_truncated_local_tail, sanitize_resource_uri_for_audit,
+    truncate_with_masked_emails,
+};
 pub use crate::error::StoreError;
 pub use crate::events::{EventRecord, TemporalBind, validate_readonly_temporal_sql};
 pub use crate::hardening::{AgentTokenRecord, STAGED_ACTION_TTL_HOURS};

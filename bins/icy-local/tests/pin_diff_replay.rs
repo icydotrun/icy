@@ -1159,6 +1159,7 @@ async fn replay_abuse_unknown_cols_nested_canary_allowlists_escaping_and_cli() {
         "staged_queue_global_cap_exceeded",
         "unstageable_synthetic_check",
         "decider_denied",
+        "recipient_erased",
     ] {
         assert_eq!(allowlist_reason_code(code), code, "bare code '{code}'");
         assert_eq!(
@@ -1268,4 +1269,143 @@ async fn replay_abuse_unknown_cols_nested_canary_allowlists_escaping_and_cli() {
     let cli_out = execute_cli(cli).await.expect("execute_cli replay");
     let cli_rep: ReplayReportV1 = serde_json::from_str(&cli_out).unwrap();
     assert_eq!(cli_rep.entries.len(), 1);
+}
+
+#[tokio::test]
+async fn replay_handles_masked_emails_target_hmacs_and_recipient_erasure() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("replay-masked-erasure.db");
+    let store = SqliteStore::open(&db_path).await.expect("open db");
+
+    let audit_key = icy_store_sqlite::AuditHmacKey::from_bytes([0x53u8; 32]);
+    let alice = "alice@replay-masked.example";
+    let alice_hmac = audit_key.hmac_recipient(alice);
+    let masked_alice = icy_store_sqlite::mask_email_address(alice);
+
+    let call_1 = Uuid::now_v7();
+    let now = Utc::now();
+
+    store
+        .append_audit(&AuditRow {
+            call_id: call_1,
+            session_id: "sess-replay-masked".to_owned(),
+            agent_id: "agent-mailer".to_owned(),
+            task_id: None,
+            namespaced_tool: "mail__send".to_owned(),
+            canonical_args_sha256: audit_key.hmac_audit_args(&[0x22u8; 32]),
+            ring0_verdict: Verdict::Allow,
+            pdp_verdict: Verdict::Ask,
+            jev_probs: None,
+            second_judge_verdict: None,
+            final_verdict: Verdict::Deny,
+            decision_status: DecisionStatus::Denied,
+            taint_state: TaintState::default(),
+            latency_ms: 9,
+            approved_by: None,
+            sealed_handles_count: 0,
+            canary_tripped: None,
+            created_at: now,
+        })
+        .await
+        .expect("audit");
+
+    store
+        .record_event(&EventRecord {
+            call_id: call_1,
+            session_id: "sess-replay-masked".to_owned(),
+            agent_id: "agent-mailer".to_owned(),
+            upstream: "mail".to_owned(),
+            tool: "send".to_owned(),
+            namespaced_tool: "mail__send".to_owned(),
+            verdict: Verdict::Deny,
+            target: Some(masked_alice.clone()),
+            metadata_json: json!({
+                "allowed": false,
+                "decision_status": "denied",
+                "error_code": "ICY_NO_APPROVER_LINKED",
+                "reasons": ["asks_after_outside_text: `mail__send`", "recipient_erased"],
+                "target_hmacs": [alice_hmac],
+                "primary_target_hmac": alice_hmac,
+            }),
+            created_at: now,
+        })
+        .await
+        .expect("event");
+
+    let before_json = run_replay(&ReplayOptions {
+        db_path: db_path.clone(),
+        filter: ReplayFilter {
+            session_or_task: Some("sess-replay-masked".to_owned()),
+            ..ReplayFilter::default()
+        },
+        max_rows: 500,
+        key_dir: None,
+        include_names: true,
+        json: true,
+    })
+    .await
+    .expect("pre-erasure replay");
+    let before_rep: ReplayReportV1 = serde_json::from_str(&before_json).unwrap();
+    assert_eq!(before_rep.dropped_unknown_fields_count, 0);
+    assert!(!before_json.contains(&alice_hmac));
+    assert!(!before_json.contains("a***"));
+    let entry = &before_rep.entries[0];
+    assert_eq!(entry.error_code.as_deref(), Some("ICY_NO_APPROVER_LINKED"));
+    assert_eq!(
+        entry.reason_codes,
+        vec![
+            "asks_after_outside_text".to_owned(),
+            "recipient_erased".to_owned(),
+        ]
+    );
+    let tr = entry.target_redacted.as_ref().unwrap();
+    assert_eq!(tr.kind, "email");
+    assert_eq!(tr.host.as_deref(), Some("replay-masked.example"));
+
+    let report = store
+        .erase_recipient(
+            alice,
+            &audit_key,
+            icy_store_sqlite::ErasureOptions {
+                dry_run: false,
+                actor: "owner:test".to_owned(),
+                approvals_cancelled: 0,
+            },
+        )
+        .await
+        .expect("erase_recipient");
+    assert_eq!(report.events_scrubbed, 1);
+    store.close().await;
+
+    let after_json = run_replay(&ReplayOptions {
+        db_path,
+        filter: ReplayFilter {
+            session_or_task: Some("sess-replay-masked".to_owned()),
+            ..ReplayFilter::default()
+        },
+        max_rows: 500,
+        key_dir: None,
+        include_names: true,
+        json: true,
+    })
+    .await
+    .expect("post-erasure replay");
+    let after_rep: ReplayReportV1 = serde_json::from_str(&after_json).unwrap();
+    assert_eq!(after_rep.dropped_unknown_fields_count, 0);
+    for forbidden in [
+        alice,
+        "replay-masked.example",
+        "a***",
+        &alice_hmac,
+        &report.subject_hmac,
+    ] {
+        assert!(
+            !after_json.contains(forbidden),
+            "post-erasure replay leaked '{forbidden}'"
+        );
+    }
+    let after_tr = after_rep.entries[0].target_redacted.as_ref().unwrap();
+    assert_eq!(after_tr.kind, "other");
+    assert!(after_tr.host.is_none());
+    assert!(after_tr.host_hmac.is_none());
 }

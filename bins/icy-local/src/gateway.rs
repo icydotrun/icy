@@ -35,8 +35,11 @@ use icy_intent::{
 };
 use icy_pdp::{PdpDecision, PdpEngine, PdpError, PdpRequest};
 use icy_store_sqlite::{
-    ArtifactKind, CallOutcome, CallRequest, CanaryTokenRecord, DryRunHit, EventRecord,
-    HeldActionRecord, SpendOutcome, SpendRecord, SqliteStore,
+    ArtifactKind, AuditHmacKey, CallOutcome, CallRequest, CanaryTokenRecord, DryRunHit,
+    ERASED_MARKER, ErasureOptions, ErasureReport, EventRecord, HeldActionRecord, SpendOutcome,
+    SpendRecord, SqliteStore, contains_email_case_insensitive, contains_email_in_json,
+    extract_normalized_emails, extract_normalized_emails_from_json, mask_emails_in_str,
+    normalize_recipient_email, open_erasure_ledger_for_append, sanitize_resource_uri_for_audit,
 };
 use icy_types::{
     ApprovalEvent, AskTimeoutBehavior, AuditRow, CanaryEvent, CanonicalCall, CanonicalDiff,
@@ -62,7 +65,7 @@ use crate::extract::{
 };
 use crate::freeze::{FreezeLatch, FreezeMatch, FreezeNotification, FreezeSource};
 use crate::held::{self, PassRefusal};
-use crate::keys::{ArgsHashKey, DeviceKeyPair};
+use crate::keys::{ArgsHashKey, DeviceKeyPair, generate_audit_hmac_key};
 use crate::pin_update::{
     DEFAULT_PIN_DIFF_TTL_SECS, PinUpdateRegistry, build_pin_diff_request,
     verify_pin_approval_decision,
@@ -155,6 +158,13 @@ pub struct GatewayOptions {
     /// icy's own keys, tokens, config and database. No call may name a path in or under these,
     /// even inside an allowed root: an agent that reads the admin token could lift a freeze.
     pub protected_paths: Vec<PathBuf>,
+    /// Dedicated local `0600` 256-bit HMAC-SHA256 key for keying `audit_log.canonical_args_sha256`,
+    /// `events.metadata_json.target_hmacs`, and `erasure_log.subject_hmac`.
+    /// Defaults to a fresh ephemeral CSPRNG key when omitted (e.g. in-memory tests).
+    pub audit_hmac_key: Option<AuditHmacKey>,
+    /// Optional path to the file-backed SQLite DB, used to append keyed HMAC entries to the
+    /// out-of-band `0600` `erased-recipients.log` ledger beside the DB.
+    pub db_path: Option<PathBuf>,
 }
 
 impl GatewayOptions {
@@ -176,6 +186,8 @@ impl GatewayOptions {
             slack: None,
             discord: None,
             protected_paths: Vec::new(),
+            audit_hmac_key: None,
+            db_path: None,
         }
     }
 
@@ -246,6 +258,22 @@ impl GatewayOptions {
     #[must_use]
     pub fn with_telemetry_options(mut self, options: TelemetryExporterOptions) -> Self {
         self.telemetry_options = Some(options);
+        self
+    }
+
+    /// Configures the dedicated local `0600` [`AuditHmacKey`] used for keyed audit arg HMACs and
+    /// recipient erasure fingerprints.
+    #[must_use]
+    pub fn with_audit_hmac_key(mut self, key: AuditHmacKey) -> Self {
+        self.audit_hmac_key = Some(key);
+        self
+    }
+
+    /// Records the file-backed SQLite DB path so recipient erasures also append keyed HMACs to the
+    /// out-of-band `0600` `erased-recipients.log` ledger beside the DB.
+    #[must_use]
+    pub fn with_db_path(mut self, db_path: PathBuf) -> Self {
+        self.db_path = Some(db_path);
         self
     }
 }
@@ -891,7 +919,7 @@ impl RelayHandler for GatewayRelayHandler {
                 Ok(()) => tracing::info!(
                     %stage_id,
                     approved = decision.approved,
-                    decided_by = %decision.decided_by,
+                    decided_by = %mask_emails_in_str(&decision.decided_by),
                     "the owner answered a held action"
                 ),
                 Err(err) => {
@@ -1246,6 +1274,8 @@ pub struct Gateway {
     policy_digest: Mutex<Option<(Arc<CompiledPolicyBundle>, String)>>,
     coalesced_exec: CoalescedExecRegistry,
     protected_paths: Vec<PathBuf>,
+    audit_hmac_key: AuditHmacKey,
+    db_path: Option<PathBuf>,
     decider: Arc<dyn SemanticDecider>,
     relay: RelayHandle,
     /// `[cloud] max_offline_secs`.
@@ -1455,6 +1485,11 @@ impl Gateway {
             options.telemetry_options.unwrap_or_default(),
         )?;
 
+        let audit_hmac_key = options
+            .audit_hmac_key
+            .unwrap_or_else(generate_audit_hmac_key);
+        let db_path = options.db_path;
+
         let gateway = Arc::new(Self {
             device_id,
             args_hash_key,
@@ -1489,6 +1524,8 @@ impl Gateway {
             policy_digest: Mutex::new(None),
             coalesced_exec: CoalescedExecRegistry::default(),
             protected_paths,
+            audit_hmac_key,
+            db_path,
             decider,
             relay,
             max_offline,
@@ -1577,6 +1614,146 @@ impl Gateway {
     #[must_use]
     pub fn pdp(&self) -> &Arc<PdpEngine> {
         &self.pdp
+    }
+
+    /// Returns the dedicated local [`AuditHmacKey`] used to key `audit_log.canonical_args_sha256`
+    /// and recipient erasure fingerprints.
+    #[must_use]
+    pub fn audit_hmac_key(&self) -> &AuditHmacKey {
+        &self.audit_hmac_key
+    }
+
+    /// Executes owner-authorized per-recipient data erasure (or a read-only dry-run preview).
+    ///
+    /// - When `dry_run == true`: counts matching in-flight pending approvals and mutable SQLite
+    ///   rows without cancelling approvals, mutating tables, opening/writing the ledger, or
+    ///   appending `erasure_log`.
+    /// - When `dry_run == false`:
+    ///   1. Acquires `stage_lock` to prevent concurrent staging races.
+    ///   2. Pre-validates and opens the `0600` non-symlink out-of-band `erased-recipients.log`
+    ///      ledger BEFORE cancelling approvals or starting the SQLite transaction (preventing
+    ///      DB-vs-ledger split-brain).
+    ///   3. Immediately fails closed any in-flight waiting approval referencing the recipient
+    ///      (covering Cloud Relay, Telegram, Slack, and Discord waiters) so it can NEVER be
+    ///      approved or executed afterward.
+    ///   4. Revokes any active in-memory approval lease targeting the recipient.
+    ///   5. Runs atomic SQLite erasure (`events`, `staged_actions`, `held_actions` where
+    ///      `used_at IS NULL`, `spend_ledger`, `approval_grants`, `taint_ledger`, `artifact_taint`,
+    ///      plus the isolated receipts hook) + append-only hash-chained `erasure_log` insertion
+    ///      inside ONE `BEGIN IMMEDIATE` transaction with `PRAGMA secure_delete = ON` +
+    ///      `PRAGMA wal_checkpoint(TRUNCATE)`.
+    ///   6. Never modifies or deletes strictly append-only `audit_log` or `call_outcomes`.
+    ///   7. Appends keyed `subject_hmac` to the pre-opened `erased-recipients.log` handle (ZERO
+    ///      raw emails) and notifies `held_reports` for every affected `held_actions` row.
+    pub async fn erase_recipient(
+        &self,
+        recipient: &str,
+        dry_run: bool,
+        actor: &str,
+    ) -> LocalResult<ErasureReport> {
+        let normalized = normalize_recipient_email(recipient).map_err(LocalError::Store)?;
+        let matches_pending = |info: &icy_approve::PendingApprovalInfo| -> bool {
+            contains_email_in_json(&info.event.canonical_diff.canonical_args, &normalized)
+                || info.event.canonical_diff.resolved_urls.iter().any(|u| {
+                    contains_email_case_insensitive(&u.normalized, &normalized)
+                        || contains_email_case_insensitive(&u.original, &normalized)
+                })
+                || info
+                    .event
+                    .canonical_diff
+                    .resolved_paths
+                    .iter()
+                    .any(|p| contains_email_case_insensitive(&p.canonical, &normalized))
+        };
+
+        if dry_run {
+            let pending_matches = self.approvals.count_pending_matching(matches_pending) as u64;
+            let report = self
+                .store
+                .erase_recipient(
+                    &normalized,
+                    &self.audit_hmac_key,
+                    ErasureOptions {
+                        dry_run: true,
+                        actor: actor.to_owned(),
+                        approvals_cancelled: pending_matches,
+                    },
+                )
+                .await
+                .map_err(LocalError::Store)?;
+            return Ok(report);
+        }
+
+        let _stage_guard = self.stage_lock.lock().await;
+
+        // Pre-validate and open the `0600` non-symlink out-of-band ledger BEFORE mutating SQLite
+        // or cancelling approvals so a symlink/permission/path error never causes split-brain.
+        let mut ledger_handle = match &self.db_path {
+            Some(db_path) => {
+                Some(open_erasure_ledger_for_append(db_path).map_err(LocalError::Store)?)
+            }
+            None => None,
+        };
+
+        let cancelled = self
+            .approvals
+            .deny_pending_matching(Utc::now(), matches_pending);
+        let approvals_cancelled = cancelled.len() as u64;
+
+        let _ = self.leases.revoke_matching(|lease| {
+            lease
+                .grant
+                .target_pattern
+                .as_deref()
+                .is_some_and(|p| contains_email_case_insensitive(p, &normalized))
+                || contains_email_case_insensitive(&lease.approved_by, &normalized)
+        });
+
+        let report = self
+            .store
+            .erase_recipient(
+                &normalized,
+                &self.audit_hmac_key,
+                ErasureOptions {
+                    dry_run: false,
+                    actor: actor.to_owned(),
+                    approvals_cancelled,
+                },
+            )
+            .await
+            .map_err(LocalError::Store)?;
+
+        if let Some(ref mut ledger) = ledger_handle {
+            ledger
+                .append_entry(&report.subject_hmac, report.created_at)
+                .map_err(LocalError::Store)?;
+        }
+
+        for stage_id in &report.affected_held_stage_ids {
+            self.report_held(*stage_id);
+        }
+
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "recipient_erased".to_owned(),
+            data: json!({
+                "subject_hmac": &report.subject_hmac,
+                "events_scrubbed": report.events_scrubbed,
+                "staged_actions_scrubbed": report.staged_actions_scrubbed,
+                "held_actions_scrubbed": report.held_actions_scrubbed,
+                "held_actions_immutable": report.held_actions_immutable,
+                "spend_ledger_scrubbed": report.spend_ledger_scrubbed,
+                "approvals_cancelled": report.approvals_cancelled,
+                "grants_revoked": report.grants_revoked,
+                "taint_scrubbed": report.taint_scrubbed,
+                "receipts_scrubbed": report.receipts_scrubbed,
+                "may_still_hold_address": report.may_still_hold_address,
+                "may_still_hold_truncated_address": report.may_still_hold_truncated_address,
+                "erasure_log_seq": report.erasure_log_seq,
+                "erasure_log_hash": &report.erasure_log_hash,
+            }),
+        });
+
+        Ok(report)
     }
 
     /// Strictly verifies a signed [`CloudToDevice::PolicySync`] frame, proves `A(P_new) ⊆ A(π_0)`
@@ -3037,7 +3214,10 @@ impl Gateway {
                 if outcome.recorded {
                     outcome.watch_only = Some(WatchOnlyRecord {
                         would_have: composed,
-                        args_sha256: hex::encode(call.canonical_args_sha256),
+                        args_sha256: hex::encode(
+                            self.audit_hmac_key
+                                .hmac_audit_args(&call.canonical_args_sha256),
+                        ),
                     });
                 } else {
                     // Never tell the agent a call was recorded when it wasn't.
@@ -4659,11 +4839,18 @@ impl Gateway {
         stage_id: Uuid,
         thread_oracle: Option<&dyn ThreadCountOracle>,
     ) -> LocalResult<StagedAction> {
-        let mut action = self
-            .store
-            .get_staged_action(stage_id)
-            .await?
-            .ok_or_else(|| LocalError::Denied(format!("staged action {stage_id} not found")))?;
+        let mut action = match self.store.get_staged_action(stage_id).await {
+            Ok(Some(action)) => action,
+            Ok(None) => {
+                return Err(LocalError::Denied(format!(
+                    "staged action {stage_id} not found"
+                )));
+            }
+            Err(icy_store_sqlite::StoreError::InvalidInput(msg)) if msg.contains("erased") => {
+                return Err(LocalError::Denied(msg));
+            }
+            Err(err) => return Err(LocalError::Store(err)),
+        };
 
         if action.status != StagedActionStatus::Pending {
             return Err(LocalError::Denied(format!(
@@ -6095,6 +6282,7 @@ impl Gateway {
 
         let (upstream, tool) =
             split_namespaced_tool(namespaced_tool).unwrap_or(("unknown", namespaced_tool));
+        let masked_reasons: Vec<String> = reasons.iter().map(|r| mask_emails_in_str(r)).collect();
         let event = EventRecord {
             call_id,
             session_id: non_empty_or(session_id, "unknown-session"),
@@ -6105,7 +6293,7 @@ impl Gateway {
             verdict: Verdict::Deny,
             target: None,
             metadata_json: json!({
-                "reasons": &reasons,
+                "reasons": &masked_reasons,
                 "error_code": &error_code,
                 "canary_tripped": &canary_tripped,
             }),
@@ -6113,20 +6301,23 @@ impl Gateway {
         };
         let _ = self.store.record_event(&event).await;
 
+        let audit_args_hmac = self.audit_hmac_key.hmac_audit_args(&canonical_args_sha256);
+        let safe_taint_state = sanitize_taint_for_audit(taint_state);
+
         let audit_row = AuditRow {
             call_id,
             session_id: non_empty_or(session_id, "unknown-session"),
             agent_id: non_empty_or(agent_id, "unknown-agent"),
             task_id: task_id.map(str::to_owned),
             namespaced_tool: non_empty_or(namespaced_tool, "unknown__unknown"),
-            canonical_args_sha256,
+            canonical_args_sha256: audit_args_hmac,
             ring0_verdict: Verdict::Deny,
             pdp_verdict: Verdict::Deny,
             jev_probs: None,
             second_judge_verdict: None,
             final_verdict: Verdict::Deny,
             decision_status: icy_types::DecisionStatus::Denied,
-            taint_state,
+            taint_state: safe_taint_state,
             latency_ms,
             approved_by: None,
             sealed_handles_count: 0,
@@ -6257,16 +6448,51 @@ impl Gateway {
             }
         };
 
-        let mut event = EventRecord::from_canonical(call, safe_final_verdict, primary_target);
-        event.metadata_json = json!({
-            "allowed": allowed,
-            "decision_status": decision_status.as_str(),
-            "dry_run_matched_rules": &dry_run_matched_rules,
-            "approved_by": &approved_by,
-            "error_code": &error_code,
-            "sealed_handles_count": sealed_handles_count,
-            "reasons": &reasons,
-        });
+        let recipient_erased = reasons.iter().any(|r| r == "recipient_erased");
+        let masked_approved_by = approved_by.as_deref().map(mask_emails_in_str);
+        let masked_reasons: Vec<String> = reasons.iter().map(|r| mask_emails_in_str(r)).collect();
+
+        let (persisted_target, target_hmacs, primary_target_hmac) = if recipient_erased {
+            (Some(ERASED_MARKER.to_owned()), Vec::new(), None)
+        } else {
+            let emails = collect_normalized_call_emails(primary_target.as_deref(), call);
+            let hmacs: Vec<String> = emails
+                .iter()
+                .map(|email| self.audit_hmac_key.hmac_recipient(email))
+                .collect();
+            let primary_hmac = primary_target
+                .as_deref()
+                .and_then(|t| extract_normalized_emails(t).into_iter().next())
+                .map(|email| self.audit_hmac_key.hmac_recipient(&email));
+            let masked_target = primary_target.map(|t| mask_emails_in_str(&t));
+            (masked_target, hmacs, primary_hmac)
+        };
+
+        let mut event = EventRecord::from_canonical(call, safe_final_verdict, persisted_target);
+        let mut meta_map = serde_json::Map::new();
+        meta_map.insert("allowed".to_owned(), json!(allowed));
+        meta_map.insert(
+            "decision_status".to_owned(),
+            json!(decision_status.as_str()),
+        );
+        meta_map.insert(
+            "dry_run_matched_rules".to_owned(),
+            json!(&dry_run_matched_rules),
+        );
+        meta_map.insert("approved_by".to_owned(), json!(&masked_approved_by));
+        meta_map.insert("error_code".to_owned(), json!(&error_code));
+        meta_map.insert(
+            "sealed_handles_count".to_owned(),
+            json!(sealed_handles_count),
+        );
+        meta_map.insert("reasons".to_owned(), json!(&masked_reasons));
+        if !target_hmacs.is_empty() {
+            meta_map.insert("target_hmacs".to_owned(), json!(&target_hmacs));
+        }
+        if let Some(primary_hmac) = primary_target_hmac {
+            meta_map.insert("primary_target_hmac".to_owned(), json!(primary_hmac));
+        }
+        event.metadata_json = Value::Object(meta_map);
         if let Err(err) = self.store.record_event(&event).await {
             tracing::warn!(call_id = %call.call_id, error = %err, "failed to persist event record");
         }
@@ -6304,22 +6530,27 @@ impl Gateway {
             }
         }
 
+        let audit_args_hmac = self
+            .audit_hmac_key
+            .hmac_audit_args(&call.canonical_args_sha256);
+        let safe_taint_state = sanitize_taint_for_audit(taint_state);
+
         let audit_row = AuditRow {
             call_id: call.call_id,
             session_id: call.session_id.clone(),
             agent_id: call.agent_id.clone(),
             task_id: call.task_id.clone(),
             namespaced_tool: call.namespaced_tool.clone(),
-            canonical_args_sha256: call.canonical_args_sha256,
+            canonical_args_sha256: audit_args_hmac,
             ring0_verdict,
             pdp_verdict,
             jev_probs,
             second_judge_verdict,
             final_verdict: safe_final_verdict,
             decision_status,
-            taint_state,
+            taint_state: safe_taint_state,
             latency_ms,
-            approved_by: approved_by.clone(),
+            approved_by: masked_approved_by.clone(),
             sealed_handles_count,
             canary_tripped: canary_tripped.clone(),
             created_at: now,
@@ -6344,7 +6575,7 @@ impl Gateway {
             final_verdict: safe_final_verdict,
             decision_status,
             dry_run_matched_rules,
-            approved_by,
+            approved_by: masked_approved_by,
             upstream_result,
             denial_reason,
             error_code,
@@ -6451,6 +6682,7 @@ fn format_resolution_reason(reason: &ResolutionReason) -> String {
         ResolutionReason::TimedOut => "approval_timed_out_fail_closed".to_owned(),
         ResolutionReason::Expired => "approval_expired_fail_closed".to_owned(),
         ResolutionReason::Frozen { scope } => format!("cancelled_by_freeze:{scope:?}"),
+        ResolutionReason::RecipientErased => "recipient_erased".to_owned(),
         ResolutionReason::RelayDisconnected => "relay_disconnected_fail_closed".to_owned(),
         ResolutionReason::TamperRejected { detail } => {
             format!("approval_tamper_rejected:{detail}")
@@ -6483,6 +6715,41 @@ pub(crate) fn hide_credentials(diff: &mut CanonicalDiff) -> bool {
         }
     }
     changed
+}
+
+fn sanitize_taint_for_audit(mut taint: TaintState) -> TaintState {
+    for src in &mut taint.tainted_sources {
+        if let Some(rest) = src.strip_prefix("resource_read:") {
+            *src = format!("resource_read:{}", sanitize_resource_uri_for_audit(rest));
+        } else {
+            *src = mask_emails_in_str(src);
+        }
+    }
+    taint
+}
+
+fn collect_normalized_call_emails(
+    primary_target: Option<&str>,
+    call: &CanonicalCall,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_email = |email: String| {
+        if seen.insert(email.clone()) {
+            out.push(email);
+        }
+    };
+
+    if let Some(t) = primary_target {
+        for email in extract_normalized_emails(t) {
+            push_email(email);
+        }
+    }
+    for email in extract_normalized_emails_from_json(&call.canonical_args) {
+        push_email(email);
+    }
+
+    out
 }
 
 /// Builds an approval request with `redact_fields` and any credential icy recognises hidden. The

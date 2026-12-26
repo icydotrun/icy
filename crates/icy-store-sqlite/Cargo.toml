@@ -13,17 +13,21 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
 icy-receipt.workspace = true
 icy-types.workspace = true
 iso_currency.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

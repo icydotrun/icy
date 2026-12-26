@@ -58,8 +58,9 @@ pub use icy_intent::{
 };
 pub use icy_pdp::PdpError;
 pub use icy_store_sqlite::{
-    DryRunHit, DryRunImpactRow, IncidentFilter, IndexedAuditRow, RecentRunSummary, ReplayFilter,
-    StoreError,
+    AuditHmacKey, DryRunHit, DryRunImpactRow, ErasureChainVerification, ErasureLedgerHandle,
+    ErasureLogEntry, ErasureOptions, ErasureReport, IncidentFilter, IndexedAuditRow,
+    RecentRunSummary, ReplayFilter, StoreError,
 };
 pub use icy_types::{
     CanaryEvent, DecisionStatus, FreezeScope, RedactedAuditEvent, SealedHandle, Verdict,
@@ -69,12 +70,14 @@ pub use icy_vault::{
 };
 
 pub use crate::cli::{
-    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, IncidentCommand,
-    InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
-    StagedCommand, ToolsCommand, build_incident_filter, execute_cli, format_init_output,
-    generate_agent_token, run_auditd_once, run_doctor, run_dream_list, run_dream_run,
+    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, ErasureLogCommand,
+    IncidentCommand, InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML,
+    ServiceCommand, StagedCommand, ToolsCommand, build_incident_filter, execute_cli,
+    format_erasure_report, format_erasure_verify_output, format_init_output, generate_agent_token,
+    run_auditd_once, run_doctor, run_dream_list, run_dream_run, run_erase_recipient,
     run_freeze_command, run_init, run_init_with_options, run_log_local, run_login, run_mcp_admin,
     run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest, run_staged_clear, run_up,
+    run_verify_erasure_log, run_verify_erasure_log_with_options,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
@@ -115,9 +118,10 @@ pub use crate::ingress::{
     origin_guard_middleware, sha256_token_bytes, sha256_token_hex, validate_loopback_origin,
 };
 pub use crate::keys::{
-    ADMIN_TOKEN_FILENAME, ArgsHashKey, DEVICE_KEY_FILENAME, DEVICE_META_FILENAME,
-    DeviceIdentityMetadata, DeviceKeyPair, build_pairing_url, load_admin_token,
-    load_or_create_admin_token, parse_verifying_key_hex,
+    ADMIN_TOKEN_FILENAME, AUDIT_HMAC_KEY_FILENAME, ArgsHashKey, DEVICE_KEY_FILENAME,
+    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, build_pairing_url,
+    generate_audit_hmac_key, load_admin_token, load_audit_hmac_key, load_or_create_admin_token,
+    load_or_generate_audit_hmac_key, parse_verifying_key_hex,
 };
 pub use crate::mcp::{
     ClassifiedResourceUri, ConfinedFileResourceFetcher, DenyAllResourceFetcher,
@@ -172,9 +176,10 @@ pub use crate::selftest::{
     ReleaseProofReport, SelfTestCase, format_selftest_report, run_selftest_suite,
 };
 pub use crate::server::{
-    AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
-    AdminStagedClearRequest, AdminStagedClearResponse, DEFAULT_KEEPALIVE_INTERVAL,
-    DEFAULT_MAX_BODY_BYTES, ServerConfig, bind_and_serve, build_router, serve_on_listener,
+    AdminEraseRequest, AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest,
+    AdminLabelsClearResponse, AdminStagedClearRequest, AdminStagedClearResponse,
+    DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MAX_BODY_BYTES, ServerConfig, bind_and_serve, build_router,
+    serve_on_listener,
 };
 #[cfg(unix)]
 pub use crate::server::{bind_and_serve_unix, serve_on_unix_listener};

@@ -20,7 +20,11 @@ use chrono::{DateTime, Utc};
 use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use icy_canon::{Ring0Canonicalizer, UrlGuard, UrlGuardPolicy, hex_encode_32};
 use icy_config::compile_and_verify_file;
-use icy_store_sqlite::{IncidentFilter, ReplayFilter, SqliteStore};
+use icy_receipt::ReceiptSigner;
+use icy_store_sqlite::{
+    ErasureChainVerification, ErasureOptions, ErasureReport, IncidentFilter, ReplayFilter,
+    SqliteStore, erasure_ledger_path, open_erasure_ledger_for_append,
+};
 use icy_types::{AuditRow, FreezeScope, Verdict};
 use rand::Rng;
 use uuid::Uuid;
@@ -38,14 +42,15 @@ use crate::incident::{
 use crate::ingress::{sha256_token_bytes, sha256_token_hex};
 use crate::keys::{
     ADMIN_TOKEN_FILENAME, DeviceKeyPair, build_pairing_url, default_icy_home_dir, load_admin_token,
-    load_or_create_admin_token, parse_verifying_key_hex,
+    load_or_create_admin_token, load_or_generate_audit_hmac_key, parse_verifying_key_hex,
 };
 use crate::mcp_admin::McpAdminServer;
 use crate::pin_diff::{DEFAULT_PIN_DIFF_MAX_TOOLS, PinDiffBaseline, PinDiffOptions, run_pin_diff};
 use crate::replay::{DEFAULT_REPLAY_MAX_ROWS, ReplayOptions, run_replay};
 use crate::server::{
-    AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
-    AdminStagedClearRequest, AdminStagedClearResponse, ServerConfig, bind_and_serve,
+    AdminEraseRequest, AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest,
+    AdminLabelsClearResponse, AdminStagedClearRequest, AdminStagedClearResponse, ServerConfig,
+    bind_and_serve,
 };
 use crate::service::{
     ServiceOptions, ServiceTarget, format_service_report, run_service_install, run_service_status,
@@ -324,6 +329,43 @@ pub enum Command {
         /// Incident subcommand.
         #[command(subcommand)]
         command: IncidentCommand,
+    },
+    /// Erase mutable records for a recipient email address (owner-only).
+    #[command(visible_alias = "erase")]
+    EraseRecipient {
+        /// Recipient email address to erase (required unless `--verify` is passed).
+        #[arg(long)]
+        recipient: Option<String>,
+        /// Preview exact per-table counts without mutating data or appending `erasure_log`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm destructive recipient erasure (required for non-dry-run unless `--verify`).
+        #[arg(long)]
+        yes: bool,
+        /// Verify cryptographic hash-chain integrity of `erasure_log`.
+        #[arg(long)]
+        verify: bool,
+        /// Path to local SQLite database (WAL mode).
+        #[arg(long, default_value = "icy.db")]
+        db: PathBuf,
+        /// Directory holding `audit-hmac.key` and `admin.token` (`0600`).
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Optional running loopback gateway URL to execute live via `POST /admin/erase-recipient`.
+        #[arg(long)]
+        gateway_url: Option<String>,
+        /// Admin password when calling `--gateway-url`. If unset, the saved password is used.
+        #[arg(long, env = "ICY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the append-only, hash-chained `erasure_log`.
+    ErasureLog {
+        /// Erasure log subcommand.
+        #[command(subcommand)]
+        command: ErasureLogCommand,
     },
     /// Manage upstream MCP tool schema SHA-256 pins.
     Pin {
@@ -699,6 +741,29 @@ pub enum IncidentCommand {
     },
 }
 
+/// Subcommands under `icy erasure-log`.
+#[derive(Debug, Subcommand)]
+pub enum ErasureLogCommand {
+    /// Verify the cryptographic SHA-256 hash chain across all `erasure_log` entries.
+    Verify {
+        /// Path to local SQLite database (WAL mode).
+        #[arg(long, default_value = "icy.db")]
+        db: PathBuf,
+        /// Directory holding `admin.token` (`0600`) when calling `--gateway-url`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Optional running loopback gateway URL to verify live via `GET /admin/erasure-log/verify`.
+        #[arg(long)]
+        gateway_url: Option<String>,
+        /// Admin password when calling `--gateway-url`. If unset, the saved password is used.
+        #[arg(long, env = "ICY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Subcommands under `icy pin`.
 #[derive(Debug, Subcommand)]
 pub enum PinCommand {
@@ -941,6 +1006,94 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
                     include_names,
                 };
                 run_incident_export(&opts).await
+            }
+        },
+        Command::EraseRecipient {
+            recipient,
+            dry_run,
+            yes,
+            verify,
+            db,
+            key_dir,
+            gateway_url,
+            admin_token,
+            json,
+        } => {
+            if verify {
+                if recipient.is_some() || dry_run || yes {
+                    return Err(LocalError::Cli(
+                        "--verify cannot be combined with --recipient, --dry-run, or --yes"
+                            .to_owned(),
+                    ));
+                }
+                let report = run_verify_erasure_log_with_options(
+                    &db,
+                    key_dir.as_deref(),
+                    gateway_url.as_deref(),
+                    admin_token.as_deref(),
+                )
+                .await?;
+                let rendered = if json {
+                    serde_json::to_string_pretty(&report)?
+                } else {
+                    format_erasure_verify_output(&report)
+                };
+                if !report.valid {
+                    return Err(LocalError::Cli(rendered));
+                }
+                return Ok(rendered);
+            }
+            let addr = recipient.ok_or_else(|| {
+                LocalError::Cli(
+                    "either --recipient <email> or --verify is required for `icy erase-recipient`"
+                        .to_owned(),
+                )
+            })?;
+            if !dry_run && !yes {
+                return Err(LocalError::Cli(
+                    "refusing destructive erasure without confirmation; pass --dry-run to preview or --yes to erase"
+                        .to_owned(),
+                ));
+            }
+            let report = run_erase_recipient(
+                &addr,
+                dry_run,
+                &db,
+                key_dir.as_deref(),
+                gateway_url.as_deref(),
+                admin_token.as_deref(),
+            )
+            .await?;
+            if json {
+                Ok(serde_json::to_string_pretty(&report)?)
+            } else {
+                Ok(format_erasure_report(&report))
+            }
+        }
+        Command::ErasureLog { command } => match command {
+            ErasureLogCommand::Verify {
+                db,
+                key_dir,
+                gateway_url,
+                admin_token,
+                json,
+            } => {
+                let report = run_verify_erasure_log_with_options(
+                    &db,
+                    key_dir.as_deref(),
+                    gateway_url.as_deref(),
+                    admin_token.as_deref(),
+                )
+                .await?;
+                let rendered = if json {
+                    serde_json::to_string_pretty(&report)?
+                } else {
+                    format_erasure_verify_output(&report)
+                };
+                if !report.valid {
+                    return Err(LocalError::Cli(rendered));
+                }
+                Ok(rendered)
             }
         },
         Command::Pin { command } => match command {
@@ -1429,6 +1582,7 @@ pub async fn run_up(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home_dir.join(FREEZE_STATE_FILENAME));
     let freeze_latch = Arc::new(FreezeLatch::with_state_file(freeze_path)?);
+    let audit_hmac_key = load_or_generate_audit_hmac_key(&home_dir)?;
 
     let (store, mut receipts) = crate::receipts::start(
         store,
@@ -1468,7 +1622,9 @@ pub async fn run_up(
         .with_url_guard_policy(UrlGuardPolicy::default())
         .with_telegram(telegram)
         .with_slack(slack)
-        .with_discord(discord);
+        .with_discord(discord)
+        .with_audit_hmac_key(audit_hmac_key)
+        .with_db_path(db_path.to_path_buf());
     if let Some(decider) = decider {
         options = options.with_decider(decider);
     }
@@ -1476,6 +1632,7 @@ pub async fn run_up(
         home_dir.clone(),
         config_path.to_path_buf(),
         db_path.to_path_buf(),
+        erasure_ledger_path(db_path),
     ];
 
     let database = store.clone();
@@ -1711,6 +1868,188 @@ pub async fn run_log_local(db_path: &Path, limit: usize, as_json: bool) -> Local
         return Ok(serde_json::to_string_pretty(&entries)?);
     }
     Ok(format_audit_table(&rows, &outcomes, &watched, &reasons))
+}
+
+/// Executes per-recipient data erasure (or `--dry-run` preview) either live against a running
+/// loopback gateway (`POST /admin/erase-recipient`) or offline directly against `db_path`.
+pub async fn run_erase_recipient(
+    recipient: &str,
+    dry_run: bool,
+    db_path: &Path,
+    key_dir: Option<&Path>,
+    gateway_url: Option<&str>,
+    admin_token: Option<&str>,
+) -> LocalResult<ErasureReport> {
+    if let Some(url) = gateway_url {
+        let endpoint = build_loopback_admin_endpoint(url, "/admin/erase-recipient")?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let mut req = client.post(&endpoint).json(&AdminEraseRequest {
+            recipient: recipient.to_owned(),
+            dry_run,
+        });
+        let resolved_token = saved_admin_token(admin_token.map(str::to_owned), key_dir)?;
+        if let Some(tok) = resolved_token {
+            req = req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LocalError::Cli(format!(
+                "gateway admin endpoint {endpoint} returned {status}: {body}"
+            )));
+        }
+        return Ok(resp.json::<ErasureReport>().await?);
+    }
+
+    // Validate recipient fail-closed BEFORE creating key, ledger, or SQLite files on disk.
+    let _ = icy_store_sqlite::normalize_recipient_email(recipient).map_err(LocalError::Store)?;
+
+    let dir = key_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_icy_home_dir);
+    let hmac_key = load_or_generate_audit_hmac_key(&dir)?;
+    // Validate & open the out-of-band `0600` non-symlink ledger BEFORE mutating SQLite to avoid
+    // DB-vs-ledger split-brain on symlink/permission/path errors.
+    let mut ledger_handle = if !dry_run {
+        Some(open_erasure_ledger_for_append(db_path).map_err(LocalError::Store)?)
+    } else {
+        None
+    };
+
+    let mut store = SqliteStore::open(db_path).await?;
+    if !dry_run && store.last_receipt().await?.is_some() {
+        // The log has to say, signed, which details were erased. Otherwise it looks tampered with.
+        let device = DeviceKeyPair::load_from_dir(&dir)?;
+        let signer = ReceiptSigner::new(device.signing_key().clone());
+        store = store.with_signer(signer).await?;
+    }
+    let report = store
+        .erase_recipient(
+            recipient,
+            &hmac_key,
+            ErasureOptions {
+                dry_run,
+                actor: "owner:cli".to_owned(),
+                approvals_cancelled: 0,
+            },
+        )
+        .await
+        .map_err(LocalError::Store)?;
+    store.close().await;
+
+    if let Some(ref mut ledger) = ledger_handle {
+        ledger
+            .append_entry(&report.subject_hmac, report.created_at)
+            .map_err(LocalError::Store)?;
+    }
+
+    Ok(report)
+}
+
+/// Verifies the append-only SHA-256 hash chain in `erasure_log` for `db_path`.
+pub async fn run_verify_erasure_log(db_path: &Path) -> LocalResult<ErasureChainVerification> {
+    run_verify_erasure_log_with_options(db_path, None, None, None).await
+}
+
+/// Verifies the append-only SHA-256 hash chain in `erasure_log`, either live via a running
+/// loopback gateway (`GET /admin/erasure-log/verify`) when `gateway_url` is provided, or offline
+/// directly against `db_path`.
+pub async fn run_verify_erasure_log_with_options(
+    db_path: &Path,
+    key_dir: Option<&Path>,
+    gateway_url: Option<&str>,
+    admin_token: Option<&str>,
+) -> LocalResult<ErasureChainVerification> {
+    if let Some(url) = gateway_url {
+        let endpoint = build_loopback_admin_endpoint(url, "/admin/erasure-log/verify")?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let mut req = client.get(&endpoint);
+        let resolved_token = saved_admin_token(admin_token.map(str::to_owned), key_dir)?;
+        if let Some(tok) = resolved_token {
+            req = req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::CONFLICT {
+            return Ok(resp.json::<ErasureChainVerification>().await?);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        return Err(LocalError::Cli(format!(
+            "gateway admin endpoint {endpoint} returned {status}: {body}"
+        )));
+    }
+
+    let store = SqliteStore::open(db_path).await?;
+    let report = store
+        .verify_erasure_log()
+        .await
+        .map_err(LocalError::Store)?;
+    store.close().await;
+    Ok(report)
+}
+
+/// Formats an [`ErasureReport`] without ever printing the raw recipient email address or
+/// mislabeling keyed HMACs as `sha256:`.
+#[must_use]
+pub fn format_erasure_report(report: &ErasureReport) -> String {
+    let header = if report.dry_run {
+        "Dry-run recipient erasure preview (NO changes applied, NO erasure_log row appended):"
+    } else {
+        "Recipient erasure complete (audit_log & call_outcomes untouched; append-only erasure_log recorded):"
+    };
+    let mut out = format!(
+        "{header}\n  subject_hmac:                     {}\n  events_scrubbed:                  {}\n  staged_actions_scrubbed:          {}\n  held_actions_scrubbed:            {}\n  held_actions_immutable:           {}\n  spend_ledger_scrubbed:            {}\n  approvals_cancelled:              {}\n  grants_revoked:                   {}\n  taint_scrubbed:                   {}\n  receipts_scrubbed:                {}\n  total_scrubbed:                   {}\n  may_still_hold_address:           {} (rows left unchanged that may still hold this address)\n  may_still_hold_truncated_address: {} (rows left unchanged that may still hold a cut-off address)",
+        report.subject_hmac,
+        report.events_scrubbed,
+        report.staged_actions_scrubbed,
+        report.held_actions_scrubbed,
+        report.held_actions_immutable,
+        report.spend_ledger_scrubbed,
+        report.approvals_cancelled,
+        report.grants_revoked,
+        report.taint_scrubbed,
+        report.receipts_scrubbed,
+        report.total_scrubbed,
+        report.may_still_hold_address,
+        report.may_still_hold_truncated_address,
+    );
+    if let (Some(seq), Some(hash)) = (report.erasure_log_seq, report.erasure_log_hash.as_deref()) {
+        let _ = write!(
+            out,
+            "\n  erasure_log_seq:                  {seq}\n  erasure_log_hash:                 {hash}"
+        );
+    }
+    out
+}
+
+/// Formats an [`ErasureChainVerification`] result for stdout/stderr.
+#[must_use]
+pub fn format_erasure_verify_output(report: &ErasureChainVerification) -> String {
+    if report.valid {
+        format!(
+            "erasure_log chain OK (entries_verified={}, head_hash={})",
+            report.entries_verified,
+            report.head_hash.as_deref().unwrap_or("(empty)"),
+        )
+    } else {
+        format!(
+            "erasure_log chain INVALID (entries_verified={}): {}",
+            report.entries_verified,
+            report
+                .error
+                .as_deref()
+                .unwrap_or("unknown verification error"),
+        )
+    }
 }
 
 /// Explicitly refreshes pinned upstream MCP tool schema SHA-256 digests (`icy pin refresh`).

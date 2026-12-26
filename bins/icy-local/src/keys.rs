@@ -21,6 +21,7 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hmac::{Hmac, KeyInit, Mac};
+use icy_store_sqlite::AuditHmacKey;
 use icy_vault::RedactionKey;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,11 @@ pub const DEVICE_META_FILENAME: &str = "device.json";
 
 /// Default filename for the admin password that icy creates when none is set.
 pub const ADMIN_TOKEN_FILENAME: &str = "admin.token";
+
+/// Default filename for the dedicated `0600` 256-bit HMAC-SHA256 key used to key
+/// `audit_log.canonical_args_sha256`, `events.metadata_json.target_hmacs`,
+/// `erasure_log.subject_hmac`, and the out-of-band erasure ledger.
+pub const AUDIT_HMAC_KEY_FILENAME: &str = "audit-hmac.key";
 
 /// Keyed hash for the argument digests in audit rows that leave this device.
 ///
@@ -110,6 +116,129 @@ pub fn load_or_create_admin_token(dir: &Path) -> LocalResult<String> {
     let token = encode_hex(&secret);
     write_secret_file_0600(&dir.join(ADMIN_TOKEN_FILENAME), token.as_bytes())?;
     Ok(token)
+}
+
+/// Generates a fresh 256-bit [`AuditHmacKey`] from the OS CSPRNG.
+#[must_use]
+pub fn generate_audit_hmac_key() -> AuditHmacKey {
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    AuditHmacKey::from_bytes(raw)
+}
+
+/// Loads the `0600` (owner-only) local [`AuditHmacKey`] from `dir/audit-hmac.key`, or `None` if
+/// absent.
+///
+/// Fails closed if the file is a symlink, has permissive permissions (`mode & 0o077 != 0` on Unix,
+/// or non-owner access on Windows), experiences a TOCTOU swap, or does not contain 64 valid hex
+/// characters.
+pub fn load_audit_hmac_key(dir: &Path) -> LocalResult<Option<AuditHmacKey>> {
+    let path = dir.join(AUDIT_HMAC_KEY_FILENAME);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(LocalError::Io(e)),
+    }
+    let raw = read_secret_file_0600(&path)?;
+    let key = AuditHmacKey::from_hex(&raw)
+        .map_err(|e| LocalError::Key(format!("invalid audit HMAC key {}: {e}", path.display())))?;
+    Ok(Some(key))
+}
+
+/// Loads `dir/audit-hmac.key` if present, or atomically generates and persists a fresh `0600`
+/// (owner-only) 256-bit key inside `dir` (`0700`) without ever overwriting a concurrently created
+/// key.
+///
+/// Uses a `0600` (`O_CREAT | O_EXCL`) temp file + fsync + `fs::hard_link` (with `create_private_file`
+/// `O_CREAT | O_EXCL` fallback if a filesystem refuses hard links): if another process creates
+/// `audit-hmac.key` concurrently, `AlreadyExists` triggers a validated reload of the winner's key
+/// rather than silently replacing it.
+pub fn load_or_generate_audit_hmac_key(dir: &Path) -> LocalResult<AuditHmacKey> {
+    if let Some(key) = load_audit_hmac_key(dir)? {
+        return Ok(key);
+    }
+    create_private_dir(dir)?;
+    let path = dir.join(AUDIT_HMAC_KEY_FILENAME);
+    let key = generate_audit_hmac_key();
+    let mut hex_line = format!("{}\n", key.to_hex());
+
+    let publish_res = create_secret_file_0600_exclusive(&path, hex_line.as_bytes());
+    zeroize::Zeroize::zeroize(&mut hex_line);
+
+    match publish_res {
+        Ok(true) => Ok(key),
+        Ok(false) => load_audit_hmac_key(dir)?.ok_or_else(|| {
+            LocalError::Key(format!(
+                "concurrent audit HMAC key creation at {} vanished before reload",
+                path.display()
+            ))
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+/// Atomically creates `path` with owner-only permissions (`0600` on Unix, owner-only ACL on
+/// Windows) WITHOUT overwriting an existing file or following a symlink.
+///
+/// Returns `Ok(true)` if this call created `path`, or `Ok(false)` if `path` already existed
+/// (including a concurrent racer creating it).
+fn create_secret_file_0600_exclusive(path: &Path, contents: &[u8]) -> LocalResult<bool> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(LocalError::Key(format!(
+                "refusing to write secret file over symlink {}",
+                path.display()
+            )));
+        }
+        return Ok(false);
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".icy_hmac_key.{}.tmp", Uuid::now_v7()));
+
+    let mut file = create_private_file(&tmp_path)?;
+    if let Err(err) = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()
+    })() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(LocalError::Io(err));
+    }
+    drop(file);
+
+    // Atomic `link` (never overwrites an existing target and never follows a target symlink).
+    match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(false)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let _ = fs::remove_file(&tmp_path);
+            // Fallback for filesystems without hard links: `create_private_file` uses
+            // `O_CREAT | O_EXCL`, which also refuses to overwrite or follow symlinks.
+            match create_private_file(path) {
+                Ok(mut f) => {
+                    f.write_all(contents)?;
+                    f.sync_all()?;
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(LocalError::Io(e)),
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(LocalError::Io(err))
+        }
+    }
 }
 
 /// Public (non-secret) metadata persisted alongside the device private key.

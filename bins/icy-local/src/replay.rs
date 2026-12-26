@@ -735,6 +735,7 @@ pub fn allowlist_reason_code(raw: &str) -> &'static str {
         "stage_redaction_error" => "stage_redaction_error",
         "owner_approved" => "owner_approved",
         "owner_denied" => "owner_denied",
+        "recipient_erased" => "recipient_erased",
         "approval_lease_matched" => "approval_lease_matched",
         "approval_lease_registered" => "approval_lease_registered",
         "ask_timeout_staged" => "ask_timeout_staged",
@@ -1423,7 +1424,10 @@ fn merge_event_meta(
             | "approved_by"
             | "sealed_handles_count"
             | "dry_run_matched_rules"
-            | "canary_tripped" => {}
+            | "canary_tripped"
+            | "target_hmacs"
+            | "primary_target_hmac"
+            | "target_hmac" => {}
             _ => {
                 *dropped_unknown = dropped_unknown.saturating_add(1 + count_nested_json_keys(v, 0));
             }

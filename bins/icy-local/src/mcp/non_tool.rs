@@ -1193,10 +1193,11 @@ pub fn classify_resource_response_taint(
         &mut ignored_read_only_hint,
     );
 
+    let safe_uri = icy_store_sqlite::sanitize_resource_uri_for_audit(uri);
     let mut sources = Vec::with_capacity(kinds.len() + 1);
-    sources.push(format!("resource_read:{uri}"));
+    sources.push(format!("resource_read:{safe_uri}"));
     for kind in &kinds {
-        sources.push(format!("resource_read:{uri}:{}", kind.as_str()));
+        sources.push(format!("resource_read:{safe_uri}:{}", kind.as_str()));
     }
 
     let taint = TaintState {
