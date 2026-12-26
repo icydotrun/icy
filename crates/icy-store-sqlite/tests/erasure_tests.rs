@@ -534,6 +534,340 @@ async fn boot_open_and_migration_0012_leave_all_existing_rows_byte_for_byte_unch
 }
 
 #[tokio::test]
+async fn upgrade_from_020_or_021_with_0013_and_0014_applies_0012_and_preserves_all_rows() {
+    // Build a real 0.2.0/0.2.1-shaped database with migrations 0001..=0011, 0013, and 0014
+    // already applied (skipping 0012), populate rows including `receipts`, `receipt_details`, and
+    // `held_actions.seal`, then open with `SqliteStore::open` and verify 0012 applies cleanly
+    // while every pre-existing row remains byte-for-byte unchanged.
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy-021-schema.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true);
+    let legacy_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("connect legacy 0.2.1");
+
+    let mig_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut legacy_migs = Vec::new();
+    for entry in fs::read_dir(&mig_dir).expect("read migrations dir") {
+        let path = entry.expect("entry").path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if name.ends_with(".sql") && !name.starts_with("0012_") {
+            legacy_migs.push((name, path));
+        }
+    }
+    legacy_migs.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        legacy_migs.len(),
+        13,
+        "expected migrations 0001..=0011, 0013, and 0014"
+    );
+
+    let legacy_mig_dir = dir.path().join("mig-021");
+    fs::create_dir_all(&legacy_mig_dir).expect("mkdir");
+    for (name, src) in &legacy_migs {
+        fs::copy(src, legacy_mig_dir.join(name)).expect("copy migration");
+    }
+    let legacy_migrator = sqlx::migrate::Migrator::new(legacy_mig_dir.as_path())
+        .await
+        .expect("legacy migrator");
+    legacy_migrator
+        .run(&legacy_pool)
+        .await
+        .expect("apply 0001..=0011, 0013, 0014");
+
+    let pre_versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&legacy_pool)
+            .await
+            .expect("pre versions");
+    assert_eq!(
+        pre_versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14],
+        "legacy DB must have 0001..=0011, 0013, 0014 applied and lack 0012"
+    );
+
+    let old_email = "existing.021.user@example.test";
+    let call_id = Uuid::now_v7().to_string();
+    let stage_id = Uuid::now_v7().to_string();
+    let now_iso = "2026-12-26T00:00:00.000000000Z";
+    let exp_iso = "2026-12-27T00:00:00.000000000Z";
+    let zeros64 = "0".repeat(64);
+    let sig128 = "a".repeat(128);
+    let salt64 = "b".repeat(64);
+    let raw_call_json = format!(r#"{{"to":"{old_email}","body":"from-021"}}"#);
+    let raw_held_json = format!(r#"{{"stage_id":"{stage_id}","to":"{old_email}"}}"#);
+    let raw_detail = format!("550 user {old_email} unknown");
+    let raw_taint_json = format!(r#"["resource_read:mailto:{old_email}"]"#);
+    let receipt_body = format!(r#"{{"kind":"decision","call_id":"{call_id}","verdict":"allow"}}"#);
+    let receipt_content = format!(r#"{{"approved_by":"{old_email}"}}"#);
+
+    sqlx::query(
+        "INSERT INTO events (call_id, session_id, agent_id, upstream, tool, namespaced_tool, verdict, target, metadata_json, created_at) \
+         VALUES (?1, 's-021', 'a-021', 'mail', 'send', 'mail__send', 'allow', ?2, ?3, 1798243200000)",
+    )
+    .bind(&call_id)
+    .bind(old_email)
+    .bind(format!(r#"{{"approved_by":"{old_email}"}}"#))
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 event");
+
+    sqlx::query(
+        "INSERT INTO spend_ledger (idempotency_key, call_id, session_id, agent_id, user_id, payee, amount_decimal, currency, created_at) \
+         VALUES ('k-021', ?1, 's-021', 'a-021', 'u-021', ?2, '42.50', 'USD', 1798243200000)",
+    )
+    .bind(&call_id)
+    .bind(old_email)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 spend");
+
+    sqlx::query(
+        "INSERT INTO staged_actions (stage_id, call_id, session_id, agent_id, namespaced_tool, canonical_call_json, body_sha256, status, staged_at, updated_at, state_precondition_json) \
+         VALUES (?1, ?2, 's-021', 'a-021', 'mail__send', ?3, ?4, 'pending', ?5, ?5, NULL)",
+    )
+    .bind(&stage_id)
+    .bind(&call_id)
+    .bind(&raw_call_json)
+    .bind(&zeros64)
+    .bind(now_iso)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 staged");
+
+    sqlx::query(
+        "INSERT INTO held_actions (stage_id, request_json, created_at, expires_at, approved, decided_by, auth_strength, decided_at, pass_expires_at, seal) \
+         VALUES (?1, ?2, ?3, ?4, 1, ?5, 'passkey', ?3, ?4, 'seal-021-hex')",
+    )
+    .bind(&stage_id)
+    .bind(&raw_held_json)
+    .bind(now_iso)
+    .bind(exp_iso)
+    .bind(old_email)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 held with 0014 seal");
+
+    sqlx::query(
+        "INSERT INTO audit_log (call_id, session_id, agent_id, namespaced_tool, canonical_args_sha256, ring0_verdict, pdp_verdict, final_verdict, decision_status, taint_trust, taint_sens, tainted_sources_json, latency_ms, approved_by, created_at, sealed_handles_count) \
+         VALUES (?1, 's-021', 'a-021', 'mail__send', ?2, 'allow', 'allow', 'allow', 'allowed_policy', 'untrusted', 'sensitive', ?3, 9, ?4, ?5, 0)",
+    )
+    .bind(&call_id)
+    .bind(&zeros64)
+    .bind(&raw_taint_json)
+    .bind(old_email)
+    .bind(now_iso)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 audit");
+
+    sqlx::query(
+        "INSERT INTO call_outcomes (call_id, phase, policy_sha256, created_at) \
+         VALUES (?1, 'started', ?2, ?3)",
+    )
+    .bind(&call_id)
+    .bind(&zeros64)
+    .bind(now_iso)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 outcome started");
+
+    sqlx::query(
+        "INSERT INTO call_outcomes (call_id, phase, outcome, detail, created_at) \
+         VALUES (?1, 'result', 'failed', ?2, ?3)",
+    )
+    .bind(&call_id)
+    .bind(&raw_detail)
+    .bind(now_iso)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 outcome result");
+
+    sqlx::query(
+        "INSERT INTO taint_ledger (session_id, trust, sens, tainted_sources_json, updated_at) \
+         VALUES ('s-021', 'untrusted', 'sensitive', ?1, ?2)",
+    )
+    .bind(&raw_taint_json)
+    .bind(now_iso)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 taint");
+
+    sqlx::query(
+        "INSERT INTO approval_grants (grant_id, scope, namespaced_tool, target_pattern, auth_strength, expires_at, created_at) \
+         VALUES ('g-021', 'tool_and_target', 'mail__send', ?1, 'passkey', ?2, ?3)",
+    )
+    .bind(old_email)
+    .bind(exp_iso)
+    .bind(now_iso)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 grant");
+
+    sqlx::query(
+        "INSERT INTO receipts (seq, call_id, body, hash, sig) \
+         VALUES (1, ?1, ?2, ?3, ?4)",
+    )
+    .bind(&call_id)
+    .bind(&receipt_body)
+    .bind(&zeros64)
+    .bind(&sig128)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 receipt (0013)");
+
+    sqlx::query(
+        "INSERT INTO receipt_details (seq, salt, content) \
+         VALUES (1, ?1, ?2)",
+    )
+    .bind(&salt64)
+    .bind(&receipt_content)
+    .execute(&legacy_pool)
+    .await
+    .expect("seed 0.2.1 receipt_details (0013)");
+
+    async fn snapshot_021(pool: &sqlx::SqlitePool) -> Vec<(String, Vec<Vec<u8>>)> {
+        let queries = [
+            (
+                "events",
+                "SELECT call_id || '|' || COALESCE(target,'') || '|' || metadata_json FROM events ORDER BY id",
+            ),
+            (
+                "spend_ledger",
+                "SELECT idempotency_key || '|' || payee || '|' || amount_decimal || '|' || currency FROM spend_ledger ORDER BY id",
+            ),
+            (
+                "staged_actions",
+                "SELECT stage_id || '|' || canonical_call_json || '|' || status FROM staged_actions ORDER BY stage_id",
+            ),
+            (
+                "held_actions",
+                "SELECT stage_id || '|' || request_json || '|' || COALESCE(decided_by,'') || '|' || COALESCE(CAST(approved AS TEXT),'') || '|' || COALESCE(seal,'') FROM held_actions ORDER BY stage_id",
+            ),
+            (
+                "audit_log",
+                "SELECT call_id || '|' || canonical_args_sha256 || '|' || tainted_sources_json || '|' || COALESCE(approved_by,'') FROM audit_log ORDER BY id",
+            ),
+            (
+                "call_outcomes",
+                "SELECT call_id || '|' || phase || '|' || COALESCE(outcome,'') || '|' || COALESCE(detail,'') FROM call_outcomes ORDER BY id",
+            ),
+            (
+                "taint_ledger",
+                "SELECT session_id || '|' || trust || '|' || sens || '|' || tainted_sources_json FROM taint_ledger ORDER BY session_id",
+            ),
+            (
+                "approval_grants",
+                "SELECT grant_id || '|' || COALESCE(target_pattern,'') || '|' || COALESCE(revoked_at,'') FROM approval_grants ORDER BY grant_id",
+            ),
+            (
+                "receipts",
+                "SELECT CAST(seq AS TEXT) || '|' || COALESCE(call_id,'') || '|' || body || '|' || hash || '|' || sig FROM receipts ORDER BY seq",
+            ),
+            (
+                "receipt_details",
+                "SELECT CAST(seq AS TEXT) || '|' || salt || '|' || COALESCE(content,'') FROM receipt_details ORDER BY seq",
+            ),
+        ];
+        let mut snap = Vec::new();
+        for (name, sql) in queries {
+            let rows: Vec<String> = sqlx::query_scalar(sql)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_else(|e| panic!("snapshot {name}: {e}"));
+            snap.push((
+                name.to_owned(),
+                rows.into_iter().map(String::into_bytes).collect(),
+            ));
+        }
+        snap
+    }
+
+    let before = snapshot_021(&legacy_pool).await;
+    legacy_pool.close().await;
+
+    // Upgrade #1: `SqliteStore::open` must apply missing migration 0012 even though 0013 & 0014
+    // were already applied, and leave every pre-existing row unchanged.
+    let upgraded = SqliteStore::open(&db_path)
+        .await
+        .expect("open upgraded 0.2.1 DB");
+
+    let migs_after: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(upgraded.pool())
+            .await
+            .expect("post-upgrade migrations");
+    assert_eq!(
+        migs_after,
+        (1..=14).map(|v| (v, true)).collect::<Vec<_>>(),
+        "all 14 migrations including 0012 must be recorded as successful"
+    );
+
+    let erasure_objects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT type, name FROM sqlite_master WHERE tbl_name = 'erasure_log' AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    )
+    .fetch_all(upgraded.pool())
+    .await
+    .expect("erasure_log schema objects");
+    assert_eq!(
+        erasure_objects,
+        vec![
+            (
+                "index".to_owned(),
+                "idx_erasure_log_subject_hmac".to_owned()
+            ),
+            ("table".to_owned(), "erasure_log".to_owned()),
+            ("trigger".to_owned(), "trg_erasure_log_no_delete".to_owned()),
+            ("trigger".to_owned(), "trg_erasure_log_no_update".to_owned()),
+        ]
+    );
+
+    let (_mode, integrity_ok) = upgraded.check_wal_integrity().await.expect("integrity");
+    assert!(integrity_ok, "PRAGMA integrity_check must pass");
+
+    let after_upgrade = snapshot_021(upgraded.pool()).await;
+    assert_eq!(
+        before, after_upgrade,
+        "upgrading a 0.2.0/0.2.1 DB must leave EVERY existing row byte-for-byte unchanged!"
+    );
+    assert!(
+        upgraded.list_erasure_log(10).await.unwrap().is_empty(),
+        "migration/boot must not append erasure_log rows"
+    );
+    let mig_rows_after_1: Vec<(i64, String, bool, i64)> = sqlx::query_as(
+        "SELECT version, CAST(installed_on AS TEXT), success, execution_time FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(upgraded.pool())
+    .await
+    .expect("mig rows 1");
+    upgraded.close().await;
+
+    // Reopen #2: idempotent — no error, no migration re-run, rows unchanged.
+    let reopened = SqliteStore::open(&db_path)
+        .await
+        .expect("reopen upgraded DB");
+    let mig_rows_after_2: Vec<(i64, String, bool, i64)> = sqlx::query_as(
+        "SELECT version, CAST(installed_on AS TEXT), success, execution_time FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(reopened.pool())
+    .await
+    .expect("mig rows 2");
+    assert_eq!(
+        mig_rows_after_1, mig_rows_after_2,
+        "migrations must not re-run on reopen"
+    );
+    let after_reopen = snapshot_021(reopened.pool()).await;
+    assert_eq!(before, after_reopen);
+    reopened.close().await;
+}
+
+#[tokio::test]
 async fn dry_run_reports_exact_counts_with_zero_mutations_and_zero_erasure_log() {
     let store = SqliteStore::open_in_memory().await.expect("open");
     let key = test_key();
