@@ -1813,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "icy-approve"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "icy-auditd"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "icy-canon"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "brush-parser",
  "chrono",
@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "icy-config"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cedar-policy",
  "cedar-policy-symcc",
@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "icy-decider"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1921,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "icy-dream"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cedar-policy",
  "cedar-policy-symcc",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "icy-esn"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "icy-ml-fixtures",
  "icy-ml-types",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "icy-governor"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "icy-ml-fixtures",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "icy-intent"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cedar-policy",
  "cedar-policy-symcc",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "icy-local"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "icy-local-stack"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2084,7 +2084,7 @@ dependencies = [
 
 [[package]]
 name = "icy-mdl"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "icy-ml-bench"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "clap",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "icy-ml-fixtures"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "half",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "icy-ml-types"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "half",
  "icy-types",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "icy-pdp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cedar-policy",
  "chrono",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "icy-receipt"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "icy-sandbox"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "landlock",
  "libc",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "icy-store-sqlite"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "icy-types"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2250,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "icy-vault"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "icy-vega"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "half",
  "icy-ml-fixtures",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "icy-vsa"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "half",
  "hex",

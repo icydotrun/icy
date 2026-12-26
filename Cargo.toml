@@ -27,7 +27,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -39,17 +39,17 @@ unsafe_code = "deny"
 
 [workspace.dependencies]
 # Internal workspace crates (Phase 0A–4)
-icy-approve = { version = "0.2.1", path = "crates/icy-approve" }
-icy-canon = { version = "0.2.1", path = "crates/icy-canon" }
-icy-config = { version = "0.2.1", path = "crates/icy-config" }
-icy-decider = { version = "0.2.1", path = "crates/icy-decider" }
-icy-intent = { version = "0.2.1", path = "crates/icy-intent" }
-icy-pdp = { version = "0.2.1", path = "crates/icy-pdp" }
-icy-receipt = { version = "0.2.1", path = "crates/icy-receipt" }
-icy-sandbox = { version = "0.2.1", path = "crates/icy-sandbox" }
-icy-store-sqlite = { version = "0.2.1", path = "crates/icy-store-sqlite" }
-icy-types = { version = "0.2.1", path = "crates/icy-types" }
-icy-vault = { version = "0.2.1", path = "crates/icy-vault" }
+icy-approve = { version = "0.3.0", path = "crates/icy-approve" }
+icy-canon = { version = "0.3.0", path = "crates/icy-canon" }
+icy-config = { version = "0.3.0", path = "crates/icy-config" }
+icy-decider = { version = "0.3.0", path = "crates/icy-decider" }
+icy-intent = { version = "0.3.0", path = "crates/icy-intent" }
+icy-pdp = { version = "0.3.0", path = "crates/icy-pdp" }
+icy-receipt = { version = "0.3.0", path = "crates/icy-receipt" }
+icy-sandbox = { version = "0.3.0", path = "crates/icy-sandbox" }
+icy-store-sqlite = { version = "0.3.0", path = "crates/icy-store-sqlite" }
+icy-types = { version = "0.3.0", path = "crates/icy-types" }
+icy-vault = { version = "0.3.0", path = "crates/icy-vault" }
 
 # Internal workspace ML crates (icy-local prototype Wave 0-2)
 icy-auditd = { path = "crates/icy-auditd" }
