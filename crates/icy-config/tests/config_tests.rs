@@ -835,7 +835,7 @@ verdict = "ask"
     assert_eq!(q0.verdict, Verdict::Ask);
     assert_eq!(
         q0.sql,
-        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND created_at >= ?2 AND (namespaced_tool = ?3)"
+        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND created_at >= ?2 AND (namespaced_tool = ?3) AND verdict != ?4"
     );
     assert_eq!(
         q0.binds,
@@ -843,6 +843,7 @@ verdict = "ask"
             TemporalBindParam::SessionId,
             TemporalBindParam::WindowStartMillis { window_secs: 300 },
             TemporalBindParam::LiteralText("gmail__send".to_string()),
+            TemporalBindParam::LiteralText("deny".to_string()),
         ]
     );
     assert!(q0.applies_to("any-agent", "gmail__send"));
@@ -874,17 +875,18 @@ verdict = "ask"
     assert!(q1.applies_to("inbox-agent", "http__post"));
     assert!(!q1.applies_to("other-agent", "gmail__send"));
 
-    // 3. Wildcard rule has no tool filter clause
+    // 3. Wildcard rule has no tool filter clause and still excludes 'deny' by default
     let q2 = &bundle.temporal_queries[2];
     assert_eq!(
         q2.sql,
-        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND created_at >= ?2"
+        "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND created_at >= ?2 AND verdict != ?3"
     );
     assert_eq!(
         q2.binds,
         vec![
             TemporalBindParam::SessionId,
             TemporalBindParam::WindowStartMillis { window_secs: 60 },
+            TemporalBindParam::LiteralText("deny".to_string()),
         ]
     );
     assert!(q2.applies_to("anyone", "anything__tool"));
@@ -896,6 +898,50 @@ verdict = "ask"
         assert!(!q.sql.contains("--"));
         assert!(!q.sql.contains("/*"));
     }
+}
+
+#[tokio::test]
+async fn temporal_rule_opt_in_watch_verdicts_deny_is_preserved() {
+    let toml_src = r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[[rules]]
+agent = "*"
+tools = ["files__read_file"]
+verdict = "allow"
+
+[[temporal_rules]]
+name = "explicit_deny_counter"
+agent = "*"
+tools = ["*"]
+window_secs = 300
+threshold = 3
+scope = "agent"
+verdict = "deny"
+watch_verdicts = ["deny"]
+"#;
+
+    let bundle = compile_and_verify(toml_src, None)
+        .await
+        .expect("explicit watch_verdicts = ['deny'] must compile");
+    assert_eq!(bundle.temporal_queries.len(), 1);
+    let q = &bundle.temporal_queries[0];
+    assert_eq!(
+        q.sql,
+        "SELECT COUNT(*) FROM events WHERE agent_id = ?1 AND created_at >= ?2 AND verdict IN (?3)"
+    );
+    assert_eq!(
+        q.binds,
+        vec![
+            TemporalBindParam::AgentId,
+            TemporalBindParam::WindowStartMillis { window_secs: 300 },
+            TemporalBindParam::LiteralText("deny".to_string()),
+        ]
+    );
 }
 
 #[test]
@@ -2444,4 +2490,90 @@ fn settings_from_before_0_1_0_are_recognised() {
     }
     let typo = icy_config::parse_config("version = 1\n[agents.a]\ntool = 1\n").expect_err("typo");
     assert!(!typo.to_string().contains("before 0.1.0"), "{typo}");
+}
+
+#[test]
+fn gateway_on_no_approver_defaults_deny_and_validates_stage_and_wait() {
+    let default_cfg = parse_config("version = 1\n").expect("default config");
+    assert_eq!(
+        default_cfg.gateway.on_no_approver,
+        icy_config::NoApproverBehavior::Deny
+    );
+
+    let stage_cfg = parse_config(
+        r#"
+version = 1
+[gateway]
+on_no_approver = "stage"
+"#,
+    )
+    .expect("stage without cloud allowed");
+    assert_eq!(
+        stage_cfg.gateway.on_no_approver,
+        icy_config::NoApproverBehavior::Stage
+    );
+
+    // wait requires [cloud] enabled = true
+    let wait_no_cloud = parse_config(
+        r#"
+version = 1
+[gateway]
+on_no_approver = "wait"
+"#,
+    )
+    .expect_err("wait without cloud must fail");
+    assert!(wait_no_cloud.to_string().contains("cloud"));
+
+    let wait_disabled_cloud = parse_config(
+        r#"
+version = 1
+[gateway]
+on_no_approver = "wait"
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
+"#,
+    )
+    .expect_err("wait with cloud.enabled = false must fail");
+    assert!(wait_disabled_cloud.to_string().contains("cloud"));
+
+    let wait_ok = parse_config(
+        r#"
+version = 1
+[gateway]
+on_no_approver = "wait"
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = true
+"#,
+    )
+    .expect("wait with cloud.enabled = true succeeds");
+    assert_eq!(
+        wait_ok.gateway.on_no_approver,
+        icy_config::NoApproverBehavior::Wait
+    );
+
+    // Invalid value ("allow") must be rejected fail-closed.
+    assert!(
+        parse_config(
+            r#"
+version = 1
+[gateway]
+on_no_approver = "allow"
+"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn ask_after_outside_text_takes_tool_names_or_a_star() {
+    let toml = |tools: &str| {
+        format!(
+            "version = 1\n[upstreams.github]\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+             ask_after_outside_text = [{tools}]\n"
+        )
+    };
+    parse_config(&toml("\"commit\", \"*\"")).expect("names and a star");
+    parse_config(&toml("\"not a tool\"")).expect_err("a name with spaces");
 }

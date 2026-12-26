@@ -23,7 +23,8 @@ pub use icy_types::{
     TaintState, TrustLevel, Verdict,
 };
 pub use loop_brake::{
-    AGENT_BRAKE_RULE_NAME, EXPORT_BRAKE_RULE_NAME, LOOP_BRAKE_RULE_NAME, REFUSAL_BRAKE_RULE_NAME,
+    AGENT_BRAKE_RULE_NAME, EXPORT_BRAKE_RULE_NAME, LOOP_BRAKE_RULE_NAME, LoopBrakeGuard,
+    MAX_ACTIVE_RESERVATIONS, REFUSAL_BRAKE_RULE_NAME,
 };
 pub use taint::{
     ResolvedTaint, is_clean, rule_of_two_floor_verdict, rule_of_two_triggers, sensitive_source,

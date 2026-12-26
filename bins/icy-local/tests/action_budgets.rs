@@ -446,3 +446,995 @@ async fn an_agent_cant_pick_another_user_for_its_spend_cap() {
     }
     assert_eq!(h.forwarded(), 1);
 }
+
+#[derive(Debug)]
+struct AlwaysDenyDecider;
+
+impl SemanticDecider for AlwaysDenyDecider {
+    fn evaluate<'a>(
+        &'a self,
+        _call: &'a CanonicalCall,
+        _pdp: &'a PdpDecision,
+        _context: &'a DeciderContext,
+    ) -> Pin<Box<dyn Future<Output = LocalResult<DeciderOutcome>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(DeciderOutcome {
+                verdict: Verdict::Deny,
+                jev_probs: None,
+                second_judge_verdict: None,
+                second_judge_failed: false,
+                storm_signal: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn refused_calls_refund_action_budget_so_valid_calls_succeed_while_hammering_still_freezes() {
+    let h = Harness::start(
+        r#"
+max_calls_per_tool = 2
+max_calls_per_agent = 2
+max_refused_per_agent = 4
+freeze_after_refused = 6
+
+[[rules]]
+agent = "*"
+tools = ["mock__send_note"]
+verdict = "deny"
+"#,
+    )
+    .await;
+
+    // 1. Policy-denied calls refund action budget (do not starve `mock__list`),
+    //    and leak zero active reservations.
+    for _ in 0..3 {
+        let denied = h.call("a", "s1", "mock__send_note", json!({})).await;
+        assert_eq!(denied.final_verdict, Verdict::Deny);
+        assert!(!denied.allowed);
+        assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+    }
+
+    // 2. Valid allowed calls still get their full 2-call budget.
+    for _ in 0..2 {
+        let ok = h.call("a", "s1", "mock__list", json!({})).await;
+        assert!(ok.allowed, "{:?}", ok.reasons);
+        assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+    }
+    assert_eq!(h.forwarded(), 2);
+
+    // 3. 3rd allowed call exceeds the 2-call budget, fails closed (no approver), and refunds cleanly.
+    let over = h.call("a", "s1", "mock__list", json!({})).await;
+    assert!(!over.allowed);
+    assert!(has(&over, "icy_loop_brake") || has(&over, "icy_agent_call_brake"));
+    assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+
+    // 4. Continued refusal hammering still reaches `freeze_after_refused = 6` and freezes the agent!
+    for _ in 0..3 {
+        let _ = h.call("a", "s1", "mock__send_note", json!({})).await;
+    }
+    let frozen = h.call("a", "s2", "mock__list", json!({})).await;
+    assert_eq!(frozen.error_code.as_deref(), Some("ICY_FROZEN"));
+}
+
+#[tokio::test]
+async fn decider_deny_and_payment_question_refund_action_budget_and_preserve_meta() {
+    // 1. Decider denial refunds action budget AND counts toward refusal brake.
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let h_dec = Harness::start_with(
+        "max_calls_per_tool = 1\nmax_calls_per_agent = 1\nmax_refused_per_agent = 2\nfreeze_after_refused = 3",
+        store,
+        |o| o.with_decider(Arc::new(AlwaysDenyDecider)),
+    )
+    .await;
+    for _ in 0..3 {
+        let out = h_dec.call("d-agent", "s", "mock__list", json!({})).await;
+        assert_eq!(out.final_verdict, Verdict::Deny);
+        assert!(has(&out, "decider_denied"));
+        assert_eq!(h_dec.gateway.pdp().active_loop_brake_reservations(), 0);
+    }
+    let frozen = h_dec.call("d-agent", "s", "mock__list", json!({})).await;
+    assert_eq!(frozen.error_code.as_deref(), Some("ICY_FROZEN"));
+
+    // 2. Payment question (`payment_without_amount` -> Ask) that fails closed (no approver)
+    //    refunds action budget so normal allowed calls still execute; known client `_meta` works.
+    let h = Harness::start(
+        "max_calls_per_tool = 1\nmax_calls_per_agent = 1\nmax_refused_per_agent = 10\nfreeze_after_refused = 20",
+    )
+    .await;
+    let pay_ask = h
+        .call("p-agent", "s-pay", "mock__pay", json!({ "payee": "acme" }))
+        .await;
+    assert!(!pay_ask.allowed);
+    assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+
+    // Known client `_meta` (e.g. `claudecode/toolUseId`, Codex `callId`) is accepted and succeeds.
+    let raw_with_meta = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mock__list",
+            "arguments": {},
+            "_meta": { "claudecode/toolUseId": "toolu_01abc", "callId": "codex-1" }
+        }
+    })
+    .to_string();
+    let validated_frame = validate_jsonrpc_frame(&raw_with_meta).expect("known _meta accepted");
+    let ok = h
+        .gateway
+        .handle_tool_call(ToolCallInput {
+            raw_frame: raw_with_meta,
+            validated_frame,
+            session_id: "s-pay".to_owned(),
+            agent_id: "p-agent".to_owned(),
+            user_id: Some("owner-1".to_owned()),
+            task_id: None,
+            stage_id: None,
+            request_id: None,
+        })
+        .await;
+    assert!(ok.allowed, "{:?}", ok.reasons);
+    assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+}
+
+#[tokio::test]
+async fn parent_child_and_watch_only_agents_refund_and_commit_cleanly() {
+    let hash = "0".repeat(64);
+    let h = Harness::start(&format!(
+        r#"
+max_calls_per_tool = 2
+max_calls_per_agent = 2
+max_refused_per_agent = 5
+freeze_after_refused = 10
+
+[agents.lead]
+token_sha256 = "{hash}"
+
+[agents.worker]
+token_sha256 = "{hash}"
+parent = "lead"
+
+[agents.watcher]
+token_sha256 = "{hash}"
+watch_only = true
+read_tools = ["mock__list"]
+
+[[rules]]
+agent = "lead"
+tools = ["mock__send_note"]
+verdict = "deny"
+"#
+    ))
+    .await;
+
+    // 1. Worker calls `mock__send_note`, which is allowed by wildcard for worker but DENIED by
+    //    `lead`. Both worker's and lead's loop-brake reservations must be refunded cleanly!
+    for _ in 0..3 {
+        let denied = h.call("worker", "s-w", "mock__send_note", json!({})).await;
+        assert_eq!(denied.final_verdict, Verdict::Deny);
+        assert!(has(&denied, "parent_limit:lead:Deny"));
+        assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+    }
+    // Lead still has its full 2-call budget intact!
+    for idx in 0..2 {
+        let ok = h
+            .call("lead", &format!("s-lead-{idx}"), "mock__list", json!({}))
+            .await;
+        assert!(ok.allowed, "{:?}", ok.reasons);
+    }
+
+    // 2. Watch-only agent: held calls do not trip refusal brake and leak 0 reservations;
+    //    `read_tools` (`mock__list`) executes normally.
+    let watched = h.call("watcher", "s-watch", "mock__other", json!({})).await;
+    assert!(!watched.allowed);
+    assert_eq!(
+        watched.error_code.as_deref(),
+        Some(icy_local::ERROR_CODE_WATCH_ONLY)
+    );
+    assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+    let read_ok = h
+        .call("watcher", "s-watch-2", "mock__list", json!({}))
+        .await;
+    assert!(read_ok.allowed, "{:?}", read_ok.reasons);
+    assert_eq!(h.gateway.pdp().active_loop_brake_reservations(), 0);
+}
+
+#[tokio::test]
+async fn direct_telegram_owner_deny_refunds_budget_and_counts_refusal_while_approve_commits() {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeTgState {
+        taps: VecDeque<(i64, &'static str)>,
+        pending_updates: VecDeque<Value>,
+        next_update_id: i64,
+    }
+
+    let tg_state = Arc::new(Mutex::new(FakeTgState {
+        taps: VecDeque::from([(42, "d"), (42, "d"), (42, "a")]),
+        pending_updates: VecDeque::new(),
+        next_update_id: 1,
+    }));
+
+    let tg_app = Router::new()
+        .route(
+            "/bot123456789:AAtest_token_for_unit_test/sendMessage",
+            post(|State(st): State<Arc<Mutex<FakeTgState>>>, Json(body): Json<Value>| async move {
+                let mut g = st.lock().unwrap();
+                let data = body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                    .as_str()
+                    .unwrap_or("");
+                let call_id = data.split_once(':').map(|(_, id)| id).unwrap_or("");
+                if let Some((uid, verb)) = g.taps.pop_front() {
+                    let update_id = g.next_update_id;
+                    g.next_update_id += 1;
+                    g.pending_updates.push_back(json!({
+                        "update_id": update_id,
+                        "callback_query": {
+                            "id": format!("cb-{update_id}"),
+                            "from": { "id": uid },
+                            "message": { "message_id": update_id, "chat": { "id": 42 }, "text": "q" },
+                            "data": format!("{verb}:{call_id}")
+                        }
+                    }));
+                }
+                Json(json!({ "ok": true, "result": { "message_id": 1 } }))
+            }),
+        )
+        .route(
+            "/bot123456789:AAtest_token_for_unit_test/getUpdates",
+            post(|State(st): State<Arc<Mutex<FakeTgState>>>, Json(_): Json<Value>| async move {
+                for _ in 0..40 {
+                    let items: Vec<Value> = {
+                        let mut g = st.lock().unwrap();
+                        g.pending_updates.drain(..).collect()
+                    };
+                    if !items.is_empty() {
+                        return Json(json!({ "ok": true, "result": items }));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Json(json!({ "ok": true, "result": [] }))
+            }),
+        )
+        .route(
+            "/bot123456789:AAtest_token_for_unit_test/answerCallbackQuery",
+            post(|| async { Json(json!({ "ok": true, "result": true })) }),
+        )
+        .route(
+            "/bot123456789:AAtest_token_for_unit_test/editMessageText",
+            post(|| async { Json(json!({ "ok": true, "result": true })) }),
+        )
+        .with_state(tg_state);
+
+    let tg_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tg");
+    let tg_addr = tg_listener.local_addr().expect("tg addr");
+    tokio::spawn(async move { axum::serve(tg_listener, tg_app).await });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mcp_app = Router::new()
+        .route("/mcp", post(upstream))
+        .with_state(Arc::clone(&calls));
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
+    let mcp_addr = mcp_listener.local_addr().expect("mcp addr");
+    tokio::spawn(async move { axum::serve(mcp_listener, mcp_app).await });
+
+    let toml = format!(
+        r#"
+version = 1
+[gateway]
+default_verdict = "ask"
+approval_timeout_secs = 5
+[telegram]
+token_env = "ICY_TELEGRAM_TOKEN"
+chat_id = 42
+approver_ids = [42]
+[upstreams.mock]
+transport = "http"
+url = "http://{mcp_addr}/mcp"
+[loop_brake]
+max_calls_per_tool = 1
+max_calls_per_agent = 1
+max_refused_per_agent = 3
+freeze_after_refused = 5
+[[rules]]
+agent = "*"
+tools = ["mock__list"]
+verdict = "allow"
+"#
+    );
+    let bundle = compile_and_verify(&toml, None).await.expect("compile");
+    let tg_cfg = bundle.config.telegram.as_ref().expect("telegram cfg");
+    let tg = icy_local::telegram::TelegramChannel::new(
+        tg_cfg,
+        "123456789:AAtest_token_for_unit_test",
+        &format!("http://{tg_addr}"),
+    )
+    .expect("tg channel");
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let (gw, mut rt) = Gateway::start(
+        bundle,
+        store,
+        GatewayOptions::new(DeviceKeyPair::generate("dev-tg")).with_telegram(Some(tg)),
+    )
+    .await
+    .expect("start");
+
+    let send = |tool: &str| {
+        let raw_frame = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": {} } })
+        .to_string();
+        let validated_frame = validate_jsonrpc_frame(&raw_frame).expect("frame");
+        ToolCallInput {
+            raw_frame,
+            validated_frame,
+            session_id: "s-tg".to_owned(),
+            agent_id: "tg-agent".to_owned(),
+            user_id: None,
+            task_id: None,
+            stage_id: None,
+            request_id: None,
+        }
+    };
+
+    // Two owner-denied Asks on Telegram refund the 1-call budget!
+    for _ in 0..2 {
+        let denied = gw.handle_tool_call(send("mock__send_note")).await;
+        assert!(!denied.allowed);
+        assert!(has(&denied, "owner_denied"));
+        assert_eq!(gw.pdp().active_loop_brake_reservations(), 0);
+    }
+    // 3rd call (owner approves on Telegram) succeeds because the two prior denials refunded,
+    // AND commits the 1-call budget!
+    let approved = gw.handle_tool_call(send("mock__send_note")).await;
+    assert!(approved.allowed, "{:?}", approved.reasons);
+    assert_eq!(approved.approved_by.as_deref(), Some("telegram:42"));
+    assert_eq!(gw.pdp().active_loop_brake_reservations(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn shared_non_tool_gate_resources_read_freeze_propagates_to_gateway_tools_call() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path().canonicalize().expect("canon");
+    let file = root.join("secret.txt");
+    std::fs::write(&file, "hi").expect("write");
+    let uri = url::Url::from_file_path(&file).expect("url").to_string();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/mcp", post(upstream))
+        .with_state(Arc::clone(&calls));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let up_addr = up_listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(up_listener, app).await });
+
+    let toml = format!(
+        r#"
+version = 1
+[gateway]
+default_verdict = "ask"
+[upstreams.mock]
+transport = "http"
+url = "http://{up_addr}/mcp"
+allowed_roots = ['{}']
+[loop_brake]
+max_refused_per_agent = 2
+freeze_after_refused = 3
+[[rules]]
+agent = "*"
+tools = ["mock__list"]
+verdict = "allow"
+[[rules]]
+agent = "*"
+tools = ["mcp__resources_read"]
+verdict = "deny"
+"#,
+        root.display()
+    );
+    let bundle = compile_and_verify(&toml, None).await.expect("compile");
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let (gateway, mut runtime) = Gateway::start(
+        bundle,
+        store.clone(),
+        GatewayOptions::new(DeviceKeyPair::generate("dev-shared-gate")),
+    )
+    .await
+    .expect("start");
+
+    // Share BOTH PdpEngine and FreezeLatch between NonToolMcpGate and Gateway!
+    let canon = Arc::new(
+        icy_canon::Ring0Canonicalizer::builder()
+            .url_guard(Arc::new(
+                icy_canon::UrlGuard::new(icy_canon::UrlGuardPolicy::default()).expect("url guard"),
+            ))
+            .fs(icy_canon::FsConfinement::new([&root]).expect("fs"))
+            .require_pinned_tools(false)
+            .build()
+            .expect("canon"),
+    );
+    let gate = Arc::new(
+        icy_local::NonToolMcpGate::new(canon, Arc::clone(gateway.pdp()), store.clone())
+            .with_freeze_latch(Arc::clone(gateway.freeze_latch()), gateway.device_id()),
+    );
+    let config = ServerConfig::for_gateway(&gateway).with_non_tool_gate(gate);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let gw_addr = listener.local_addr().expect("addr");
+    tokio::spawn(serve_on_listener(
+        listener,
+        Arc::clone(&gateway),
+        config,
+        std::future::pending(),
+    ));
+
+    let mut sse_rx = gateway.subscribe_sse();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+
+    // Hammer denied `resources/read` 3 times -> triggers `Gateway::apply_local_freeze` + SSE!
+    for _ in 0..3 {
+        let resp: Value = client
+            .post(format!("http://{gw_addr}/mcp"))
+            .header("Mcp-Session-Id", "sess-rr")
+            .header("X-Icy-Agent-Id", "rr-agent")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .send()
+            .await
+            .expect("send")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            resp["error"]["data"]["error_code"],
+            "ICY_RESOURCE_READ_DENIED"
+        );
+    }
+
+    // Confirm Gateway::apply_local_freeze broadcast a freeze SSE event AND blocks tools/call!
+    let mut saw_freeze_sse = false;
+    while let Ok(ev) = sse_rx.try_recv() {
+        if ev.event == "freeze" {
+            saw_freeze_sse = true;
+        }
+    }
+    assert!(
+        saw_freeze_sse,
+        "shared NonToolMcpGate freeze must route through Gateway::apply_local_freeze SSE"
+    );
+
+    let tool_resp: Value = client
+        .post(format!("http://{gw_addr}/mcp"))
+        .header("Mcp-Session-Id", "sess-rr")
+        .header("X-Icy-Agent-Id", "rr-agent")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "mock__list", "arguments": {} }
+        }))
+        .send()
+        .await
+        .expect("send")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(tool_resp["error"]["data"]["error_code"], "ICY_FROZEN");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(gateway.pdp().active_loop_brake_reservations(), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn compiled_bundle_resources_read_freeze_thaws_cleanly_and_session_freeze_never_escalates_to_agent()
+ {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path().canonicalize().expect("canon");
+    let file = root.join("secret.txt");
+    std::fs::write(&file, "hi").expect("write");
+    let uri = url::Url::from_file_path(&file).expect("url").to_string();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/mcp", post(upstream))
+        .with_state(Arc::clone(&calls));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let up_addr = up_listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(up_listener, app).await });
+
+    let toml = format!(
+        r#"
+version = 1
+[gateway]
+default_verdict = "ask"
+[upstreams.mock]
+transport = "http"
+url = "http://{up_addr}/mcp"
+allowed_roots = ['{}']
+[loop_brake]
+max_refused_per_agent = 2
+freeze_after_refused = 3
+[[rules]]
+agent = "*"
+tools = ["mock__list"]
+verdict = "allow"
+[[rules]]
+agent = "*"
+tools = ["mcp__resources_read"]
+verdict = "deny"
+"#,
+        root.display()
+    );
+    let bundle = compile_and_verify(&toml, None).await.expect("compile");
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let (gateway, mut runtime) = Gateway::start(
+        bundle.clone(),
+        store.clone(),
+        GatewayOptions::new(DeviceKeyPair::generate("dev-bundle-gate")),
+    )
+    .await
+    .expect("start gateway");
+
+    // Use `ServerConfig::with_compiled_bundle` directly (MEDIUM-2: must share both
+    // `gateway.pdp()` and `gateway.freeze_latch()` so thawing on Gateway unfreezes resources/read).
+    let config = ServerConfig::for_gateway(&gateway)
+        .with_compiled_bundle(bundle, store, icy_canon::UrlGuardPolicy::default())
+        .expect("with_compiled_bundle");
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let gw_addr = gw_listener.local_addr().expect("gw addr");
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve_on_listener(
+        gw_listener,
+        Arc::clone(&gateway),
+        config,
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+
+    // (a) Hammer denied `resources/read` 3 times -> freezes `rr-thaw`, then thaw on Gateway ->
+    //     subsequent `resources/read` MUST resume (ICY_RESOURCE_READ_DENIED, NOT ICY_FROZEN)!
+    for _ in 0..3 {
+        let resp: Value = client
+            .post(format!("http://{gw_addr}/mcp"))
+            .header("Mcp-Session-Id", "sess-rr-1")
+            .header("X-Icy-Agent-Id", "rr-thaw")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .send()
+            .await
+            .expect("send")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(
+            resp["error"]["data"]["error_code"],
+            "ICY_RESOURCE_READ_DENIED"
+        );
+    }
+    let frozen_rr: Value = client
+        .post(format!("http://{gw_addr}/mcp"))
+        .header("Mcp-Session-Id", "sess-rr-1")
+        .header("X-Icy-Agent-Id", "rr-thaw")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": uri }
+        }))
+        .send()
+        .await
+        .expect("send")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(frozen_rr["error"]["data"]["error_code"], "ICY_FROZEN");
+
+    gateway
+        .apply_local_freeze(
+            FreezeScope::Agent {
+                agent_id: "rr-thaw".to_owned(),
+            },
+            false,
+            FreezeSource::LocalAdminApi,
+        )
+        .await
+        .expect("unfreeze agent");
+
+    let resumed_rr: Value = client
+        .post(format!("http://{gw_addr}/mcp"))
+        .header("Mcp-Session-Id", "sess-rr-1")
+        .header("X-Icy-Agent-Id", "rr-thaw")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": uri }
+        }))
+        .send()
+        .await
+        .expect("send")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        resumed_rr["error"]["data"]["error_code"], "ICY_RESOURCE_READ_DENIED",
+        "thawing on Gateway must also unfreeze resources/read (no private FreezeLatch split-brain): {resumed_rr}"
+    );
+
+    // (b) An active `FreezeScope::Session` freeze + a single denied `resources/read` (below
+    //     `freeze_after_refused`) MUST NOT escalate to `FreezeScope::Agent`!
+    let gate_unit = icy_local::NonToolMcpGate::from_bundle(
+        gateway.pdp().bundle().as_ref().clone(),
+        gateway.store().clone(),
+        icy_canon::UrlGuardPolicy::default(),
+    )
+    .expect("unit gate")
+    .with_pdp(Arc::clone(gateway.pdp()))
+    .with_freeze_latch(Arc::clone(gateway.freeze_latch()), gateway.device_id());
+    gateway
+        .apply_local_freeze(
+            FreezeScope::Session {
+                session_id: "sess-frozen-only".to_owned(),
+            },
+            true,
+            FreezeSource::LocalAdminApi,
+        )
+        .await
+        .expect("session freeze");
+
+    // 1 denied `resources/read` on an unfrozen session for `sess-agent` (1 < 3).
+    let d1 = gate_unit
+        .handle_resources_read(
+            &icy_local::NonToolContext {
+                session_id: "sess-clean".to_owned(),
+                agent_id: "sess-agent".to_owned(),
+                user_id: None,
+                task_epoch_id: None,
+            },
+            Some(&json!({ "uri": uri })),
+        )
+        .await
+        .expect_err("denied");
+    assert!(!d1.triggered_refusal_freeze);
+    assert!(
+        gateway
+            .freeze_latch()
+            .check(gateway.device_id(), "sess-agent", "sess-clean")
+            .is_none(),
+        "a single denied resources/read with an unrelated Session freeze must not escalate to Agent freeze"
+    );
+
+    // Verify `sess-agent` can still call allowed `mock__list` on `sess-clean` over HTTP!
+    let ok_tool: Value = client
+        .post(format!("http://{gw_addr}/mcp"))
+        .header("Mcp-Session-Id", "sess-clean")
+        .header("X-Icy-Agent-Id", "sess-agent")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "mock__list", "arguments": {} }
+        }))
+        .send()
+        .await
+        .expect("send")
+        .json()
+        .await
+        .expect("json");
+    assert!(ok_tool.get("result").is_some(), "expected allow: {ok_tool}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn failing_direct_bot_and_mid_wait_relay_disconnect_do_not_freeze_and_unapproved_check_releases_payment()
+ {
+    use futures_util::{SinkExt, StreamExt};
+    use icy_types::{CloudToDevice, DeviceToCloud, RelayFrame};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/mcp", post(upstream))
+        .with_state(Arc::clone(&calls));
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let up_addr = up_listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(up_listener, app).await });
+
+    // 1. Failing direct Telegram bot (HTTP 500 on sendMessage) across rotating sessions MUST
+    //    count `relay_send_failed` (/mcp) and `approval_send_failed:` (/v1/check) toward
+    //    `freeze_after_refused = 3`, AND unapproved `handle_check(..., wait_for_approval = false)`
+    //    MUST release `UnsentPayment` reservations (LOW-1)!
+    let bad_tg_app =
+        Router::new().fallback(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR });
+    let bad_tg_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tg");
+    let bad_tg_addr = bad_tg_listener.local_addr().expect("tg addr");
+    tokio::spawn(async move { axum::serve(bad_tg_listener, bad_tg_app).await });
+
+    let tg_toml = format!(
+        r#"
+version = 1
+[gateway]
+default_verdict = "ask"
+approval_timeout_secs = 2
+[telegram]
+token_env = "TG_TOKEN"
+chat_id = 42
+approver_ids = [42]
+[loop_brake]
+max_calls_per_tool = 10
+max_calls_per_agent = 10
+max_refused_per_agent = 2
+freeze_after_refused = 3
+[spend_caps]
+currency = "USD"
+per_session_max = "30.00"
+per_agent_daily_max = "30.00"
+[upstreams.mock]
+transport = "http"
+url = "http://{up_addr}/mcp"
+[[rules]]
+agent = "*"
+tools = ["mock__list"]
+verdict = "allow"
+"#
+    );
+    let tg_bundle = compile_and_verify(&tg_toml, None).await.expect("compile");
+    let tg_cfg = tg_bundle.config.telegram.as_ref().expect("tg cfg");
+    let tg_chan = icy_local::telegram::TelegramChannel::new(
+        tg_cfg,
+        "123456789:AAtesttoken",
+        &format!("http://{bad_tg_addr}"),
+    )
+    .expect("tg channel");
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let (gw_tg, mut rt_tg) = Gateway::start(
+        tg_bundle,
+        store,
+        GatewayOptions::new(DeviceKeyPair::generate("dev-bad-tg")).with_telegram(Some(tg_chan)),
+    )
+    .await
+    .expect("start");
+
+    // LOW-1: Unapproved `/v1/check` (`wait_for_approval = false`) on a $25 payment without an
+    //        idempotency_key (session max $30) MUST release `UnsentPayment` instead of burning the
+    //        Ring-0 `SpendWindowTracker` reservation!
+    for i in 0..3 {
+        let chk = gw_tg
+            .handle_check(
+                icy_local::CheckRequest {
+                    session_id: "sess-pay-check".to_owned(),
+                    agent_id: "pay-checker".to_owned(),
+                    namespaced_tool: "hook__pay".to_owned(),
+                    args: json!({
+                        "amount": "25.00",
+                        "currency": "USD",
+                        "payee": "vendor-1"
+                    }),
+                    task_id: None,
+                    wait_for_approval: false,
+                },
+                Some("user-1".to_owned()),
+            )
+            .await;
+        assert_eq!(
+            chk.verdict,
+            Verdict::Ask,
+            "unapproved check #{i} must stay Ask (not Ring-0 spend_cap_exceeded Deny): {chk:?}"
+        );
+    }
+
+    // Item #2: Failing direct bot on `/mcp` across 3 distinct sessions MUST NOT count as refusals
+    // or freeze `bot-mcp` (matching v0.1.0: only an owner's actual NO counts, not channel outages).
+    for i in 0..3 {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "id": i,
+            "method": "tools/call",
+            "params": { "name": "mock__write", "arguments": {} }
+        })
+        .to_string();
+        let out = gw_tg
+            .handle_tool_call(ToolCallInput {
+                validated_frame: validate_jsonrpc_frame(&raw).expect("valid"),
+                raw_frame: raw,
+                session_id: format!("sess-bot-mcp-{i}"),
+                agent_id: "bot-mcp".to_owned(),
+                user_id: None,
+                task_id: None,
+                stage_id: None,
+                request_id: None,
+            })
+            .await;
+        assert!(!out.allowed);
+        assert!(out.reasons.iter().any(|r| r == "relay_send_failed"));
+    }
+    let allowed_after_bot_mcp = gw_tg
+        .handle_check(
+            icy_local::CheckRequest {
+                session_id: "sess-bot-mcp-fresh".to_owned(),
+                agent_id: "bot-mcp".to_owned(),
+                namespaced_tool: "mock__list".to_owned(),
+                args: json!({}),
+                task_id: None,
+                wait_for_approval: false,
+            },
+            None,
+        )
+        .await;
+    assert_eq!(allowed_after_bot_mcp.verdict, Verdict::Allow);
+    assert!(allowed_after_bot_mcp.error_code.is_none());
+
+    // Item #2: Failing direct bot on `/v1/check` (`wait_for_approval = true`) across 3 distinct
+    // sessions MUST NOT freeze `bot-chk`!
+    for i in 0..3 {
+        let chk = gw_tg
+            .handle_check(
+                icy_local::CheckRequest {
+                    session_id: format!("sess-bot-chk-{i}"),
+                    agent_id: "bot-chk".to_owned(),
+                    namespaced_tool: "mock__write".to_owned(),
+                    args: json!({}),
+                    task_id: None,
+                    wait_for_approval: true,
+                },
+                None,
+            )
+            .await;
+        assert_eq!(chk.verdict, Verdict::Deny);
+    }
+    let allowed_after_bot_chk = gw_tg
+        .handle_check(
+            icy_local::CheckRequest {
+                session_id: "sess-bot-chk-fresh".to_owned(),
+                agent_id: "bot-chk".to_owned(),
+                namespaced_tool: "mock__list".to_owned(),
+                args: json!({}),
+                task_id: None,
+                wait_for_approval: false,
+            },
+            None,
+        )
+        .await;
+    assert_eq!(allowed_after_bot_chk.verdict, Verdict::Allow);
+    assert!(allowed_after_bot_chk.error_code.is_none());
+    rt_tg.shutdown().await;
+
+    // 2. Item #2: Mid-wait relay disconnect (`relay_disconnected_fail_closed`) across 3 rotating
+    //    sessions MUST NOT count as refusals or freeze `drop-agent`!
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let ws_addr = ws_listener.local_addr().expect("ws addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = ws_listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let ch = serde_json::to_string(&RelayFrame::CloudToDevice(
+                    CloudToDevice::AuthChallenge { nonce: [0x11; 32] },
+                ))
+                .expect("ser");
+                if sink.send(Message::Text(ch.into())).await.is_err() {
+                    return;
+                }
+                while let Some(Ok(Message::Text(txt))) = stream.next().await {
+                    if let Ok(RelayFrame::DeviceToCloud(DeviceToCloud::ApprovalRequest(_))) =
+                        serde_json::from_str::<RelayFrame>(txt.as_str())
+                    {
+                        // Immediately close the socket mid-wait so the gateway hits
+                        // `ResolutionReason::RelayDisconnected` -> `relay_disconnected_fail_closed`.
+                        let _ = sink.close().await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cloud_sk = ed25519_dalek::SigningKey::from_bytes(&[0x55u8; 32]);
+    let relay_toml = format!(
+        r#"
+version = 1
+[gateway]
+default_verdict = "ask"
+approval_timeout_secs = 5
+[cloud]
+enabled = true
+relay_url = "ws://{ws_addr}/v1/relay"
+[loop_brake]
+max_calls_per_tool = 10
+max_calls_per_agent = 10
+max_refused_per_agent = 2
+freeze_after_refused = 3
+[upstreams.mock]
+transport = "http"
+url = "http://{up_addr}/mcp"
+[[rules]]
+agent = "*"
+tools = ["mock__list"]
+verdict = "allow"
+"#
+    );
+    let relay_bundle = compile_and_verify(&relay_toml, None)
+        .await
+        .expect("compile");
+    let relay_store = SqliteStore::open_in_memory().await.expect("store");
+    let opts = GatewayOptions::new(DeviceKeyPair::generate("dev-mid-drop"))
+        .with_cloud_verifying_key(Some(cloud_sk.verifying_key()));
+    let (gw_r, mut rt_r) = Gateway::start(relay_bundle, relay_store, opts)
+        .await
+        .expect("start");
+
+    for i in 0..3 {
+        assert!(
+            gw_r.relay()
+                .wait_connected(std::time::Duration::from_secs(5))
+                .await
+        );
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "id": i,
+            "method": "tools/call",
+            "params": { "name": "mock__write", "arguments": {} }
+        })
+        .to_string();
+        let out = gw_r
+            .handle_tool_call(ToolCallInput {
+                validated_frame: validate_jsonrpc_frame(&raw).expect("valid"),
+                raw_frame: raw,
+                session_id: format!("sess-drop-{i}"),
+                agent_id: "drop-agent".to_owned(),
+                user_id: None,
+                task_id: None,
+                stage_id: None,
+                request_id: None,
+            })
+            .await;
+        assert!(!out.allowed);
+        assert!(
+            out.reasons
+                .iter()
+                .any(|r| r == "relay_disconnected_fail_closed"),
+            "expected relay_disconnected_fail_closed: {:?}",
+            out.reasons
+        );
+    }
+    let allowed_after_drop = gw_r
+        .handle_check(
+            icy_local::CheckRequest {
+                session_id: "sess-drop-fresh".to_owned(),
+                agent_id: "drop-agent".to_owned(),
+                namespaced_tool: "mock__list".to_owned(),
+                args: json!({}),
+                task_id: None,
+                wait_for_approval: false,
+            },
+            None,
+        )
+        .await;
+    assert_eq!(allowed_after_drop.verdict, Verdict::Allow);
+    assert!(allowed_after_drop.error_code.is_none());
+    rt_r.shutdown().await;
+}

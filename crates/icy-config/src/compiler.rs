@@ -344,6 +344,20 @@ impl CompiledPolicyBundle {
         })
     }
 
+    /// Returns `true` if the owner listed `namespaced_tool` under its upstream's
+    /// `ask_after_outside_text`.
+    #[must_use]
+    pub fn asks_after_outside_text(&self, namespaced_tool: &str) -> bool {
+        let Some((upstream, tool)) = namespaced_tool.split_once("__") else {
+            return false;
+        };
+        self.config.upstreams.get(upstream).is_some_and(|u| {
+            u.ask_after_outside_text
+                .iter()
+                .any(|t| t == "*" || t == tool || t == namespaced_tool)
+        })
+    }
+
     /// Returns `true` if the operator listed `namespaced_tool` in `trusted_output_tools`.
     pub fn has_trusted_output(&self, namespaced_tool: &str) -> bool {
         namespaced_tool
@@ -1000,7 +1014,11 @@ fn lower_temporal_rule(rule: &TemporalRule) -> Result<LoweredTemporalQuery, Conf
         clauses.push(format!("({})", tool_clauses.join(" OR ")));
     }
 
-    // 4. Optional historical verdict filter.
+    // 4. Historical verdict filter.
+    // When `watch_verdicts` is omitted, exclude `'deny'` events by default so refused calls
+    // (policy denials, Ring-0 denials, owner-denied/timed-out asks) do not exhaust rate-limit
+    // budgets and lock out subsequent allowed calls. Owners can still opt in to counting denials
+    // by specifying `watch_verdicts = ["deny"]` (or `["allow", "ask", "deny"]`).
     if let Some(verdicts) = &rule.watch_verdicts {
         let mut placeholders = Vec::with_capacity(verdicts.len());
         for verdict in verdicts {
@@ -1013,6 +1031,9 @@ fn lower_temporal_rule(rule: &TemporalRule) -> Result<LoweredTemporalQuery, Conf
             placeholders.push(format!("?{}", binds.len()));
         }
         clauses.push(format!("verdict IN ({})", placeholders.join(", ")));
+    } else {
+        binds.push(TemporalBindParam::LiteralText("deny".to_string()));
+        clauses.push(format!("verdict != ?{}", binds.len()));
     }
 
     let sql = format!(

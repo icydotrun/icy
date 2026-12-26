@@ -22,6 +22,9 @@ use crate::codec::{
 };
 use crate::error::StoreError;
 
+/// How long a staged action remains open before expiring (matches `HELD_ACTION_TTL_HOURS`).
+pub const STAGED_ACTION_TTL_HOURS: i64 = 24;
+
 /// Metadata record for a stored hashed per-agent loopback bearer token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTokenRecord {
@@ -257,6 +260,193 @@ impl SqliteStore {
         .await?;
 
         rows.iter().map(decode_staged_action_row).collect()
+    }
+
+    /// Counts open pending Morning Outbox [`StagedAction`] rows for a specific `session_id`
+    /// as of `Utc::now()`.
+    ///
+    /// A row counts as open only when `status = 'pending'` AND either it was staged within the
+    /// last 24 hours OR it has a matching `held_actions` row with `approved IS NULL` and
+    /// `expires_at > now`. Older rows are ignored without modifying or deleting them.
+    pub async fn count_pending_staged_actions_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<u64, StoreError> {
+        self.count_open_staged_actions_for_session_at(session_id, Utc::now())
+            .await
+    }
+
+    /// Counts open pending Morning Outbox [`StagedAction`] rows for a specific `session_id`
+    /// evaluated at timestamp `now`.
+    pub async fn count_open_staged_actions_for_session_at(
+        &self,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let cutoff = format_rfc3339_nanos(now - chrono::Duration::hours(STAGED_ACTION_TTL_HOURS));
+        let now_str = format_rfc3339_nanos(now);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM staged_actions s \
+             WHERE s.session_id = ?1 \
+               AND s.status = 'pending' \
+               AND ( \
+                   (NOT EXISTS (SELECT 1 FROM held_actions h WHERE h.stage_id = s.stage_id) \
+                    AND COALESCE(julianday(s.staged_at) > julianday(?2), 1)) \
+                   OR EXISTS ( \
+                       SELECT 1 FROM held_actions h \
+                       WHERE h.stage_id = s.stage_id \
+                         AND ( \
+                             (h.approved IS NULL AND julianday(h.expires_at) > julianday(?3)) \
+                             OR (h.approved IS 1 AND h.used_at IS NULL AND julianday(h.pass_expires_at) > julianday(?3)) \
+                         ) \
+                   ) \
+               )",
+        )
+        .bind(session_id)
+        .bind(&cutoff)
+        .bind(&now_str)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Counts all open pending Morning Outbox [`StagedAction`] rows across the local store
+    /// as of `Utc::now()`.
+    ///
+    /// A row counts as open only when `status = 'pending'` AND either it has no `held_actions`
+    /// row and was staged within the last 24 hours, OR it has a matching `held_actions` row with
+    /// `approved IS NULL` and `expires_at > now` (or an unexpired unused approved pass). Older
+    /// rows are ignored without modifying or deleting them.
+    pub async fn count_pending_staged_actions(&self) -> Result<u64, StoreError> {
+        self.count_open_staged_actions_at(Utc::now()).await
+    }
+
+    /// Counts all open pending Morning Outbox [`StagedAction`] rows across the local store
+    /// evaluated at timestamp `now`.
+    pub async fn count_open_staged_actions_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let cutoff = format_rfc3339_nanos(now - chrono::Duration::hours(STAGED_ACTION_TTL_HOURS));
+        let now_str = format_rfc3339_nanos(now);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM staged_actions s \
+             WHERE s.status = 'pending' \
+               AND ( \
+                   (NOT EXISTS (SELECT 1 FROM held_actions h WHERE h.stage_id = s.stage_id) \
+                    AND COALESCE(julianday(s.staged_at) > julianday(?1), 1)) \
+                   OR EXISTS ( \
+                       SELECT 1 FROM held_actions h \
+                       WHERE h.stage_id = s.stage_id \
+                         AND ( \
+                             (h.approved IS NULL AND julianday(h.expires_at) > julianday(?2)) \
+                             OR (h.approved IS 1 AND h.used_at IS NULL AND julianday(h.pass_expires_at) > julianday(?2)) \
+                         ) \
+                   ) \
+               )",
+        )
+        .bind(&cutoff)
+        .bind(&now_str)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Explicitly clears one (`Some(stage_id)`) or all (`None`) currently open (waiting) Morning
+    /// Outbox [`StagedAction`] rows on owner request by transitioning `staged_actions.status` to
+    /// `'expired'` and closing any matching unanswered `held_actions` rows (`approved = 0`,
+    /// `decided_by = 'owner:cleared'`) inside a single SQLite transaction.
+    ///
+    /// Already-expired historical rows are left untouched. Returns the `stage_id`s of the cleared
+    /// rows. Never runs automatically.
+    pub async fn clear_pending_staged_actions(
+        &self,
+        stage_id: Option<Uuid>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let cutoff = format_rfc3339_nanos(now - chrono::Duration::hours(STAGED_ACTION_TTL_HOURS));
+        let now_str = format_rfc3339_nanos(now);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw_ids: Vec<String> = match stage_id {
+            Some(id) => {
+                sqlx::query_scalar(
+                    "SELECT s.stage_id FROM staged_actions s \
+                     WHERE s.stage_id = ?1 \
+                       AND s.status = 'pending' \
+                       AND ( \
+                           (NOT EXISTS (SELECT 1 FROM held_actions h WHERE h.stage_id = s.stage_id) \
+                            AND COALESCE(julianday(s.staged_at) > julianday(?2), 1)) \
+                           OR EXISTS ( \
+                               SELECT 1 FROM held_actions h \
+                               WHERE h.stage_id = s.stage_id \
+                                 AND ( \
+                                     (h.approved IS NULL AND julianday(h.expires_at) > julianday(?3)) \
+                                     OR (h.approved IS 1 AND h.used_at IS NULL AND julianday(h.pass_expires_at) > julianday(?3)) \
+                                 ) \
+                           ) \
+                       )",
+                )
+                .bind(id.to_string())
+                .bind(&cutoff)
+                .bind(&now_str)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT s.stage_id FROM staged_actions s \
+                     WHERE s.status = 'pending' \
+                       AND ( \
+                           (NOT EXISTS (SELECT 1 FROM held_actions h WHERE h.stage_id = s.stage_id) \
+                            AND COALESCE(julianday(s.staged_at) > julianday(?1), 1)) \
+                           OR EXISTS ( \
+                               SELECT 1 FROM held_actions h \
+                               WHERE h.stage_id = s.stage_id \
+                                 AND ( \
+                                     (h.approved IS NULL AND julianday(h.expires_at) > julianday(?2)) \
+                                     OR (h.approved IS 1 AND h.used_at IS NULL AND julianday(h.pass_expires_at) > julianday(?2)) \
+                                 ) \
+                           ) \
+                       )",
+                )
+                .bind(&cutoff)
+                .bind(&now_str)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+
+        let mut cleared = Vec::with_capacity(raw_ids.len());
+        for raw_id in &raw_ids {
+            let updated = sqlx::query(
+                "UPDATE staged_actions SET status = 'expired', updated_at = ?2 \
+                 WHERE stage_id = ?1 AND status = 'pending'",
+            )
+            .bind(raw_id)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 1 {
+                cleared.push(parse_uuid(raw_id)?);
+                sqlx::query(
+                    "UPDATE held_actions \
+                     SET approved = 0, decided_by = 'owner:cleared', decided_at = ?2, \
+                         pass_expires_at = NULL \
+                     WHERE stage_id = ?1 AND approved IS NULL",
+                )
+                .bind(raw_id)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        // A cleared action's yes is over too.
+        for id in &cleared {
+            self.answers.spend(*id, now);
+        }
+        Ok(cleared)
     }
 
     /// Transitions a [`StagedAction`] to a terminal status (`released`,

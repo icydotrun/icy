@@ -47,7 +47,7 @@ pub use crate::audit::{DryRunHit, DryRunImpactRow, RecentRunSummary};
 pub use crate::canary::{CanaryTokenRecord, VALID_CANARY_KINDS};
 pub use crate::error::StoreError;
 pub use crate::events::{EventRecord, TemporalBind, validate_readonly_temporal_sql};
-pub use crate::hardening::AgentTokenRecord;
+pub use crate::hardening::{AgentTokenRecord, STAGED_ACTION_TTL_HOURS};
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::incident::{
     IncidentAuditRowRaw, IncidentDryRunHitRaw, IncidentEventRowRaw, IncidentFilter,

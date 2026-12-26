@@ -28,9 +28,10 @@ use icy_types::{
     SensitivityLevel, TaintState, TrustLevel, Verdict,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::PdpError;
-use crate::loop_brake::LoopBrake;
+use crate::loop_brake::{LoopBrake, LoopBrakeGuard, ReservationToken};
 use crate::taint::{
     persist_post_verdict_taint, propagate_session_taint_to_artifact, resolve_call_taint,
     rule_of_two_floor_verdict, rule_of_two_triggers,
@@ -217,6 +218,46 @@ fn validate_policy_bundle(bundle: &CompiledPolicyBundle) -> Result<(), PdpError>
     Ok(())
 }
 
+/// RAII guard inside [`PdpEngine::evaluate`] ensuring early `Err` returns or cancelled futures
+/// never leak entries in `LoopBrake::active_reservations` (settling fail-closed on drop).
+struct EvalReservationGuard<'a> {
+    loop_brake: &'a LoopBrake,
+    token: Option<ReservationToken>,
+    armed: bool,
+}
+
+impl<'a> EvalReservationGuard<'a> {
+    fn new(loop_brake: &'a LoopBrake, token: Option<ReservationToken>) -> Self {
+        Self {
+            loop_brake,
+            token,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn refund(&mut self) -> Result<(), PdpError> {
+        self.armed = false;
+        if let Some(token) = &self.token {
+            self.loop_brake.refund_token(token)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EvalReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(token) = &self.token
+        {
+            let _ = self.loop_brake.commit_token(token);
+        }
+    }
+}
+
 /// Deterministic Policy Decision Point backed by a SymCC-verified [`CompiledPolicyBundle`],
 /// embedded [`SqliteStore`], and reused `cedar-policy` v4.16.0 [`Authorizer`].
 ///
@@ -230,7 +271,7 @@ pub struct PdpEngine {
     agent_entity_type: EntityTypeName,
     tool_entity_type: EntityTypeName,
     invoke_action_uid: EntityUid,
-    loop_brake: LoopBrake,
+    loop_brake: Arc<LoopBrake>,
 }
 
 impl PdpEngine {
@@ -256,7 +297,7 @@ impl PdpEngine {
             agent_entity_type,
             tool_entity_type,
             invoke_action_uid,
-            loop_brake: LoopBrake::default(),
+            loop_brake: Arc::new(LoopBrake::default()),
         })
     }
 
@@ -343,6 +384,34 @@ impl PdpEngine {
         let bundle = self.try_bundle()?;
         self.loop_brake
             .record_refusal(agent_id, now, &bundle.config.loop_brake)
+    }
+
+    /// Atomically and idempotently refunds the action-budget slot (`(session_id, tool)` and
+    /// `agent_id`) previously reserved for `call_id` when the call is refused or does not execute
+    /// upstream. Returns `true` if a slot was refunded and `false` if already refunded, committed,
+    /// or unknown. Never touches or weakens the refusal-hammering counter (`record_refusal`).
+    pub fn refund_loop_brake(&self, call_id: Uuid) -> Result<bool, PdpError> {
+        self.loop_brake.refund(call_id)
+    }
+
+    /// Marks `call_id`'s action-budget reservation as committed (executed) so a subsequent refund
+    /// call is a no-op and tracking state is reclaimed promptly.
+    pub fn commit_loop_brake(&self, call_id: Uuid) -> Result<(), PdpError> {
+        self.loop_brake.commit(call_id)
+    }
+
+    /// Returns an RAII [`LoopBrakeGuard`] bound to `call_id` so downstream async pipelines
+    /// (`Gateway::handle_tool_call`, `handle_check`, `NonToolMcpGate::handle_resources_read`)
+    /// never leak `active_reservations` on client disconnect, cancellation, or panic.
+    #[must_use]
+    pub fn guard_loop_brake(&self, call_id: Uuid) -> LoopBrakeGuard {
+        LoopBrakeGuard::new(Arc::clone(&self.loop_brake), call_id)
+    }
+
+    /// Returns the number of currently tracked refundable reservations (diagnostics & testing).
+    #[must_use]
+    pub fn active_loop_brake_reservations(&self) -> usize {
+        self.loop_brake.active_reservation_count()
     }
 
     /// Charges a tool result to `agent_id`'s export budget. Returns `false` once the window total
@@ -555,8 +624,12 @@ impl PdpEngine {
         }
 
         // Reserve this attempt before any await, so parallel calls cannot share one budget slot
-        // and a failed event write cannot hide a call from the count.
-        let loop_brake = self.loop_brake.reserve(call, &bundle.config.loop_brake)?;
+        // and a failed event write cannot hide a call from the count. The RAII guard ensures
+        // early `Err` returns or cancelled futures never leak `active_reservations` (settling
+        // fail-closed on drop). If `final_verdict == Verdict::Deny`, the slot is refunded
+        // atomically without weakening the separate refusal-hammering brake.
+        let reserve = self.loop_brake.reserve(call, &bundle.config.loop_brake)?;
+        let mut eval_guard = EvalReservationGuard::new(&self.loop_brake, reserve.reservation);
 
         // 1–3. Run independent read-only SQLite phases (taint lookup, temporal queries, spend
         //      quotas) concurrently; deterministic reason ordering is preserved below.
@@ -578,7 +651,7 @@ impl PdpEngine {
             self.evaluate_spend_quotas(&bundle, req),
         )?;
 
-        for rule in loop_brake {
+        for rule in reserve.triggered {
             temporal.trigger(rule);
         }
 
@@ -675,6 +748,17 @@ impl PdpEngine {
             ));
         }
 
+        let outside_text_triggered =
+            taint_untrusted && bundle.asks_after_outside_text(&call.namespaced_tool);
+        if outside_text_triggered {
+            let floor = bundle.config.gateway.default_verdict.compose(Verdict::Ask);
+            pdp_verdict = pdp_verdict.compose(floor);
+            reasons.push(format!(
+                "asks_after_outside_text: `{}`",
+                call.namespaced_tool
+            ));
+        }
+
         // 8. Strictly monotone composition with Ring-0 verdict: NEVER downgrade ring0_verdict.
         let final_verdict = Verdict::compose(req.ring0_verdict, pdp_verdict);
 
@@ -688,7 +772,7 @@ impl PdpEngine {
             rule_of_two_triggered,
             &cedar_outcome,
             temporal.verdict,
-            new_payee_triggered,
+            new_payee_triggered || outside_text_triggered,
         )?;
 
         // Derive explicit DecisionStatus: dry-run rules only annotate Allow verdicts and can
@@ -712,6 +796,16 @@ impl PdpEngine {
             final_verdict,
         )
         .await?;
+
+        // 10. Refund the action-budget slot if the call was refused at PDP/Ring-0, so refusals
+        //     never lock out subsequent allowed calls. Refusal hammering is counted separately via
+        //     `record_refusal`. For non-Deny verdicts, disarm so the caller's `LoopBrakeGuard`
+        //     commits or refunds once execution resolves.
+        if final_verdict == Verdict::Deny {
+            eval_guard.refund()?;
+        } else {
+            eval_guard.disarm();
+        }
 
         let latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
@@ -763,7 +857,7 @@ impl PdpEngine {
         rule_of_two_triggered: bool,
         cedar_outcome: &CedarEvalOutcome,
         temporal_verdict: Option<Verdict>,
-        new_payee_triggered: bool,
+        other_ask: bool,
     ) -> Result<Option<AskMode>, PdpError> {
         if final_verdict != Verdict::Ask {
             return Ok(None);
@@ -774,7 +868,7 @@ impl PdpEngine {
         }
 
         // Independent non-Rule-of-Two escalations preserve synchronous AskMode::Live.
-        if ring0_verdict == Verdict::Ask || temporal_verdict.is_some() || new_payee_triggered {
+        if ring0_verdict == Verdict::Ask || temporal_verdict.is_some() || other_ask {
             return Ok(Some(AskMode::Live));
         }
 

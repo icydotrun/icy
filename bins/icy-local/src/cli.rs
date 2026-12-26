@@ -45,7 +45,7 @@ use crate::pin_diff::{DEFAULT_PIN_DIFF_MAX_TOOLS, PinDiffBaseline, PinDiffOption
 use crate::replay::{DEFAULT_REPLAY_MAX_ROWS, ReplayOptions, run_replay};
 use crate::server::{
     AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
-    ServerConfig, bind_and_serve,
+    AdminStagedClearRequest, AdminStagedClearResponse, ServerConfig, bind_and_serve,
 };
 use crate::service::{
     ServiceOptions, ServiceTarget, format_service_report, run_service_install, run_service_status,
@@ -69,6 +69,7 @@ listen = "127.0.0.1:8737"
 default_verdict = "ask"
 approval_timeout_secs = 120
 fatigue_cap_15m = 10
+# on_no_approver = "deny" # "deny" (fail-closed default), "stage" (hold in outbox), or "wait" (queue while relay reconnects)
 
 [cloud]
 relay_url = "wss://app.icy.run/v1/relay"
@@ -114,6 +115,8 @@ new_payee_requires_ask = true
 # answers = "trusted"
 # List the tools that return private content:
 # private_tools = ["read_email"]
+# List the tools that ask once the agent has read outside text, even if a rule allows them:
+# ask_after_outside_text = ["send"]
 # [upstreams.gmail.declared_text_fields]   # optional free text not listed here asks first
 # "send.body" = ["message"]
 
@@ -297,6 +300,12 @@ pub enum Command {
         /// Admin password. If unset, the one icy created is used.
         #[arg(long, env = "ICY_ADMIN_TOKEN")]
         admin_token: Option<String>,
+    },
+    /// Manage staged (waiting) actions in the local outbox.
+    Staged {
+        /// Staged outbox subcommand.
+        #[command(subcommand)]
+        command: StagedCommand,
     },
     /// Inspect immutable audit logs.
     Log {
@@ -585,6 +594,28 @@ pub enum CliFreezeScope {
     Session,
 }
 
+/// Subcommands under `icy staged`.
+#[derive(Debug, Subcommand)]
+pub enum StagedCommand {
+    /// Clear one or all waiting staged actions so they can no longer be released or approved.
+    Clear {
+        /// Stage ID (UUID) of a single waiting action to clear. Mutually exclusive with `--all`.
+        stage_id: Option<uuid::Uuid>,
+        /// Clear all waiting staged actions. Mutually exclusive with `stage_id`.
+        #[arg(long)]
+        all: bool,
+        /// Running gateway base URL (must be loopback).
+        #[arg(long, default_value = "http://127.0.0.1:8737")]
+        gateway_url: String,
+        /// Directory that holds the admin password icy created, if `icy up` used `--key-dir`.
+        #[arg(long)]
+        key_dir: Option<PathBuf>,
+        /// Admin password. If unset, the one icy created is used.
+        #[arg(long, env = "ICY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+}
+
 /// Subcommands under `icy log`.
 #[derive(Debug, Subcommand)]
 pub enum LogCommand {
@@ -869,6 +900,18 @@ pub async fn execute_cli(cli: Cli) -> LocalResult<String> {
             let admin_token = saved_admin_token(admin_token, key_dir.as_deref())?;
             run_clear_labels(agent, &gateway_url, admin_token.as_deref()).await
         }
+        Command::Staged { command } => match command {
+            StagedCommand::Clear {
+                stage_id,
+                all,
+                gateway_url,
+                key_dir,
+                admin_token,
+            } => {
+                let admin_token = saved_admin_token(admin_token, key_dir.as_deref())?;
+                run_staged_clear(stage_id, all, &gateway_url, admin_token.as_deref()).await
+            }
+        },
         Command::Log { command } => match command {
             LogCommand::Local { db, limit, json } => run_log_local(&db, limit, json).await,
         },
@@ -1514,6 +1557,46 @@ pub async fn run_clear_labels(
     Ok(match done.sessions_forgotten {
         0 => format!("Nothing to clear for {who}. Check the agent id if you expected something."),
         n => format!("Cleared {who}: {n} old session(s) no longer pass on their labels."),
+    })
+}
+
+/// Clears one (`Some(stage_id)`) or all (`all = true`) waiting staged actions on the running
+/// loopback gateway using the owner's admin password.
+pub async fn run_staged_clear(
+    stage_id: Option<uuid::Uuid>,
+    all: bool,
+    gateway_url: &str,
+    admin_token: Option<&str>,
+) -> LocalResult<String> {
+    if stage_id.is_some() == all {
+        return Err(LocalError::Cli(
+            "specify either a `<stage_id>` UUID or `--all`, not both or neither".to_owned(),
+        ));
+    }
+    let endpoint = build_loopback_admin_endpoint(gateway_url, "/admin/staged/clear")?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let mut req = client
+        .post(&endpoint)
+        .json(&AdminStagedClearRequest { stage_id, all });
+    if let Some(tok) = admin_token {
+        req = req.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(LocalError::Cli(format!(
+            "gateway admin endpoint {endpoint} returned {status}: {body}"
+        )));
+    }
+    let done: AdminStagedClearResponse = resp.json().await?;
+    Ok(match done.cleared {
+        0 => "No waiting staged actions to clear.".to_owned(),
+        n => format!("Cleared {n} waiting staged action(s)."),
     })
 }
 

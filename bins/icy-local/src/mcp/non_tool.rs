@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use chrono::Utc;
 use icy_canon::{
     CanonRequest, FsConfinement, Ring0Canonicalizer, SpendPolicy, SpendWindowTracker, UrlGuard,
     UrlGuardPolicy,
@@ -33,12 +34,15 @@ use icy_canon::{
 use icy_config::CompiledPolicyBundle;
 use icy_pdp::{PdpEngine, PdpRequest, taint_observation};
 use icy_store_sqlite::SqliteStore;
-use icy_types::{CanonicalPath, CanonicalUrl, SensitivityLevel, TaintState, TrustLevel, Verdict};
+use icy_types::{
+    CanonicalPath, CanonicalUrl, FreezeScope, SensitivityLevel, TaintState, TrustLevel, Verdict,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::{Host, Url};
 
 use crate::error::{LocalError, LocalResult};
+use crate::freeze::{FreezeLatch, FreezeSource};
 
 /// MCP JSON-RPC method name for server-initiated or client-invoked LLM sampling.
 pub const METHOD_SAMPLING_CREATE_MESSAGE: &str = "sampling/createMessage";
@@ -143,6 +147,11 @@ pub struct NonToolDenial {
     /// Snapshot of session taint when relevant (e.g., `sampling/createMessage`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_taint: Option<TaintState>,
+    /// True ONLY when this specific refusal tripped `loop_brake.freeze_after_refused` on the
+    /// gate's `PdpEngine`. Used by the HTTP server to propagate an agent freeze without racing
+    /// with concurrent session-scoped freezes.
+    #[serde(skip)]
+    pub triggered_refusal_freeze: bool,
 }
 
 impl NonToolDenial {
@@ -367,12 +376,14 @@ impl ResourceFetcher for ConfinedFileResourceFetcher {
 
 /// Gate enforcing fail-closed policies on non-`tools/call` MCP methods (`sampling/createMessage`,
 /// `elicitation/create`, and `resources/read`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NonToolMcpGate {
     canon: Arc<Ring0Canonicalizer>,
     pdp: Arc<PdpEngine>,
     store: SqliteStore,
     fetcher: Arc<dyn ResourceFetcher>,
+    freeze_latch: Arc<FreezeLatch>,
+    device_id: String,
 }
 
 impl NonToolMcpGate {
@@ -385,6 +396,8 @@ impl NonToolMcpGate {
             pdp,
             store,
             fetcher: Arc::new(DenyAllResourceFetcher),
+            freeze_latch: Arc::new(FreezeLatch::new()),
+            device_id: "non-tool-gate".to_owned(),
         }
     }
 
@@ -440,10 +453,73 @@ impl NonToolMcpGate {
         self
     }
 
+    /// Binds this gate to a shared [`PdpEngine`] (e.g., from [`crate::Gateway`]) so
+    /// `resources/read` and `tools/call` share action budgets, refusal counters, and live policy.
+    #[must_use]
+    pub fn with_pdp(mut self, pdp: Arc<PdpEngine>) -> Self {
+        self.pdp = pdp;
+        self
+    }
+
+    /// Binds this gate to a shared [`FreezeLatch`] and local `device_id` (e.g., from [`crate::Gateway`])
+    /// so `resources/read` checks and triggers the same agent freeze latch as `tools/call`.
+    #[must_use]
+    pub fn with_freeze_latch(
+        mut self,
+        freeze_latch: Arc<FreezeLatch>,
+        device_id: impl Into<String>,
+    ) -> Self {
+        self.freeze_latch = freeze_latch;
+        self.device_id = device_id.into();
+        self
+    }
+
+    /// Returns a reference to the backing [`PdpEngine`].
+    #[must_use]
+    pub fn pdp(&self) -> &Arc<PdpEngine> {
+        &self.pdp
+    }
+
+    /// Returns a reference to the backing [`FreezeLatch`].
+    #[must_use]
+    pub fn freeze_latch(&self) -> &Arc<FreezeLatch> {
+        &self.freeze_latch
+    }
+
     /// Returns a reference to the backing [`SqliteStore`].
     #[must_use]
     pub fn store(&self) -> &SqliteStore {
         &self.store
+    }
+
+    fn note_refusal(&self, agent_id: &str) -> bool {
+        let freeze = self
+            .pdp
+            .record_refusal(agent_id, Utc::now())
+            .unwrap_or_else(|err| {
+                tracing::error!(
+                    agent_id,
+                    error = %err,
+                    "resources/read refusal counter failed; freezing agent"
+                );
+                true
+            });
+        if freeze {
+            let scope = FreezeScope::Agent {
+                agent_id: agent_id.to_owned(),
+            };
+            if let Err(err) =
+                self.freeze_latch
+                    .apply_local(scope, true, FreezeSource::LocalAdminApi, Utc::now())
+            {
+                tracing::error!(
+                    agent_id,
+                    error = %err,
+                    "failed to apply agent freeze on resources/read"
+                );
+            }
+        }
+        freeze
     }
 
     /// Returns the persisted taint state for `task_epoch_id`.
@@ -481,7 +557,29 @@ impl NonToolMcpGate {
         ctx: &NonToolContext,
         params: Option<&Value>,
     ) -> Result<ResourceReadOutcome, NonToolDenial> {
-        let (uri, params_had_hint, param_epoch) = parse_resources_read_params(params)?;
+        // Step 0: Freeze latch check (fail-closed before Ring-0 / PDP / fetch).
+        if let Some(freeze_match) =
+            self.freeze_latch
+                .check(&self.device_id, &ctx.agent_id, &ctx.session_id)
+        {
+            return Err(NonToolDenial {
+                method: METHOD_RESOURCES_READ.to_owned(),
+                verdict: Verdict::Deny,
+                error_code: "ICY_FROZEN".to_owned(),
+                message: freeze_match.reason(),
+                reasons: vec!["freeze_latch_active".to_owned()],
+                session_taint: None,
+                triggered_refusal_freeze: false,
+            });
+        }
+
+        let (uri, params_had_hint, param_epoch) = match parse_resources_read_params(params) {
+            Ok(parsed) => parsed,
+            Err(mut denial) => {
+                denial.triggered_refusal_freeze = self.note_refusal(&ctx.agent_id);
+                return Err(denial);
+            }
+        };
         let effective_epoch = ctx.task_epoch_id.clone().or(param_epoch);
 
         if params_had_hint {
@@ -494,7 +592,13 @@ impl NonToolMcpGate {
         }
 
         // Step 1: Ring-0 URI classification & scheme/traversal guard.
-        let classified = validate_and_classify_resource_uri(&uri)?;
+        let classified = match validate_and_classify_resource_uri(&uri) {
+            Ok(c) => c,
+            Err(mut denial) => {
+                denial.triggered_refusal_freeze = self.note_refusal(&ctx.agent_id);
+                return Err(denial);
+            }
+        };
 
         // Step 2: Ring-0 canonicalization (`FsConfinement` for `file://`, `UrlGuard` for HTTP(S)).
         let canonical_args_json = serde_json::to_string(&json!({ "uri": classified.uri }))
@@ -518,6 +622,7 @@ impl NonToolMcpGate {
             .collect();
 
         if canon_outcome.verdict == Verdict::Deny {
+            let triggered_refusal_freeze = self.note_refusal(&ctx.agent_id);
             return Err(NonToolDenial {
                 method: METHOD_RESOURCES_READ.to_owned(),
                 verdict: Verdict::Deny,
@@ -527,6 +632,7 @@ impl NonToolMcpGate {
                 }),
                 reasons: ring0_reasons,
                 session_taint: None,
+                triggered_refusal_freeze,
             });
         }
 
@@ -541,6 +647,7 @@ impl NonToolMcpGate {
         let pdp_decision = match self.pdp.evaluate(&pdp_req).await {
             Ok(dec) => dec,
             Err(err) => {
+                let triggered_refusal_freeze = self.note_refusal(&ctx.agent_id);
                 return Err(NonToolDenial {
                     method: METHOD_RESOURCES_READ.to_owned(),
                     verdict: Verdict::Deny,
@@ -548,15 +655,19 @@ impl NonToolMcpGate {
                     message: format!("resources/read PDP evaluation failed closed: {err}"),
                     reasons: vec![format!("pdp_error:{err}")],
                     session_taint: None,
+                    triggered_refusal_freeze,
                 });
             }
         };
+        let lb_guard = self.pdp.guard_loop_brake(call.call_id);
 
         let mut all_reasons = ring0_reasons;
         all_reasons.extend(pdp_decision.reasons.iter().cloned());
 
         match pdp_decision.final_verdict {
             Verdict::Deny => {
+                let _ = lb_guard.refund();
+                let triggered_refusal_freeze = self.note_refusal(&ctx.agent_id);
                 return Err(NonToolDenial {
                     method: METHOD_RESOURCES_READ.to_owned(),
                     verdict: Verdict::Deny,
@@ -564,9 +675,15 @@ impl NonToolMcpGate {
                     message: "resources/read denied by policy".to_owned(),
                     reasons: all_reasons,
                     session_taint: Some(pdp_decision.taint_state),
+                    triggered_refusal_freeze,
                 });
             }
             Verdict::Ask => {
+                // Fail-closed Ask on `resources/read` never fetches: refund the action-budget slot
+                // so it does not lock out allowed calls, while still counting toward the refusal
+                // brake so hammering an unapproved resource cannot loop infinitely.
+                let _ = lb_guard.refund();
+                let triggered_refusal_freeze = self.note_refusal(&ctx.agent_id);
                 return Err(NonToolDenial {
                     method: METHOD_RESOURCES_READ.to_owned(),
                     verdict: Verdict::Ask,
@@ -575,6 +692,7 @@ impl NonToolMcpGate {
                         .to_owned(),
                     reasons: all_reasons,
                     session_taint: Some(pdp_decision.taint_state),
+                    triggered_refusal_freeze,
                 });
             }
             Verdict::Allow => {}
@@ -586,8 +704,12 @@ impl NonToolMcpGate {
             .read_resource(&classified.uri, &call.resolved_paths, &call.resolved_urls)
             .await
         {
-            Ok(val) => val,
+            Ok(val) => {
+                let _ = lb_guard.commit();
+                val
+            }
             Err(err) => {
+                let _ = lb_guard.refund();
                 return Err(NonToolDenial {
                     method: METHOD_RESOURCES_READ.to_owned(),
                     verdict: Verdict::Deny,
@@ -595,6 +717,7 @@ impl NonToolMcpGate {
                     message: format!("resources/read fetch failed: {err}"),
                     reasons: vec![format!("resource_fetch_error:{err}")],
                     session_taint: Some(pdp_decision.taint_state),
+                    triggered_refusal_freeze: false,
                 });
             }
         };
@@ -622,6 +745,7 @@ impl NonToolMcpGate {
                     message: format!("failed to persist resource taint (fail-closed): {err}"),
                     reasons: vec![format!("taint_persist_error:{err}")],
                     session_taint: None,
+                    triggered_refusal_freeze: false,
                 });
             }
         };
@@ -644,6 +768,7 @@ impl NonToolMcpGate {
                 ),
                 reasons: vec![format!("task_epoch_taint_persist_error:{err}")],
                 session_taint: Some(merged_taint),
+                triggered_refusal_freeze: false,
             });
         }
 
@@ -750,6 +875,7 @@ pub async fn evaluate_sampling_create_message(
                 "sampling_sensitive_session_unconditional_deny".to_owned(),
             ],
             session_taint: Some(recorded_taint),
+            triggered_refusal_freeze: false,
         }
     } else {
         NonToolDenial {
@@ -759,6 +885,7 @@ pub async fn evaluate_sampling_create_message(
             message: "sampling/createMessage denied fail-closed by default policy".to_owned(),
             reasons: vec!["sampling_default_deny".to_owned()],
             session_taint: Some(recorded_taint),
+            triggered_refusal_freeze: false,
         }
     }
 }
@@ -780,6 +907,7 @@ pub fn evaluate_elicitation_create(
             "aspi_deceptive_prompt_defense".to_owned(),
         ],
         session_taint: None,
+        triggered_refusal_freeze: false,
     }
 }
 
@@ -803,6 +931,7 @@ pub fn inspect_upstream_request(frame: &Value) -> Result<(), NonToolDenial> {
                 "aspi_deceptive_prompt_defense".to_owned(),
             ],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     }
     if method == METHOD_SAMPLING_CREATE_MESSAGE || method.starts_with("sampling/") {
@@ -813,6 +942,7 @@ pub fn inspect_upstream_request(frame: &Value) -> Result<(), NonToolDenial> {
             message: format!("stripped/denied upstream-initiated '{method}' request (fail-closed)"),
             reasons: vec!["upstream_sampling_stripped".to_owned()],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     }
     Ok(())
@@ -895,6 +1025,7 @@ pub fn validate_and_classify_resource_uri(
                 .to_owned(),
             reasons: vec!["ring0:invalid_resource_uri".to_owned()],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     }
 
@@ -907,6 +1038,7 @@ pub fn validate_and_classify_resource_uri(
             message: "resources/read URI contains encoded null byte".to_owned(),
             reasons: vec!["ring0:null_byte_uri".to_owned()],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     }
 
@@ -917,6 +1049,7 @@ pub fn validate_and_classify_resource_uri(
         message: format!("unparseable resources/read URI: {err}"),
         reasons: vec![format!("ring0:uri_parse_error:{err}")],
         session_taint: None,
+        triggered_refusal_freeze: false,
     })?;
 
     let scheme = parsed.scheme();
@@ -928,6 +1061,7 @@ pub fn validate_and_classify_resource_uri(
             message: format!("forbidden resources/read URI scheme '{scheme}'"),
             reasons: vec![format!("ring0:forbidden_uri_scheme:{scheme}")],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     }
 
@@ -944,6 +1078,7 @@ pub fn validate_and_classify_resource_uri(
                         message: format!("non-local file:// host '{host}' rejected"),
                         reasons: vec!["ring0:remote_file_uri_rejected".to_owned()],
                         session_taint: None,
+                        triggered_refusal_freeze: false,
                     });
                 }
             }
@@ -960,6 +1095,7 @@ pub fn validate_and_classify_resource_uri(
                     message: "path traversal ('..') rejected in file:// resource URI".to_owned(),
                     reasons: vec!["ring0:file_uri_path_traversal".to_owned()],
                     session_taint: None,
+                    triggered_refusal_freeze: false,
                 });
             }
             let file_path = parsed.to_file_path().map_err(|()| NonToolDenial {
@@ -969,6 +1105,7 @@ pub fn validate_and_classify_resource_uri(
                 message: "invalid file:// resource path".to_owned(),
                 reasons: vec!["ring0:invalid_file_uri_path".to_owned()],
                 session_taint: None,
+                triggered_refusal_freeze: false,
             })?;
             let path_str = file_path
                 .to_str()
@@ -979,6 +1116,7 @@ pub fn validate_and_classify_resource_uri(
                     message: "non-UTF-8 file:// resource path rejected".to_owned(),
                     reasons: vec!["ring0:non_utf8_file_uri".to_owned()],
                     session_taint: None,
+                    triggered_refusal_freeze: false,
                 })?
                 .to_owned();
 
@@ -1004,6 +1142,7 @@ pub fn validate_and_classify_resource_uri(
                     message: "path traversal ('..') rejected in resource URI".to_owned(),
                     reasons: vec!["ring0:uri_path_traversal".to_owned()],
                     session_taint: None,
+                    triggered_refusal_freeze: false,
                 });
             }
             Ok(ClassifiedResourceUri {
@@ -1165,6 +1304,7 @@ fn parse_resources_read_params(
             message: "resources/read requires a JSON object 'params' containing 'uri'".to_owned(),
             reasons: vec!["ring0:missing_resources_read_params".to_owned()],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     };
 
@@ -1176,6 +1316,7 @@ fn parse_resources_read_params(
             message: "resources/read requires a string 'params.uri'".to_owned(),
             reasons: vec!["ring0:missing_resource_uri".to_owned()],
             session_taint: None,
+            triggered_refusal_freeze: false,
         });
     };
 
@@ -1586,5 +1727,176 @@ verdict = "allow"
             .expect("epoch taint");
         assert_eq!(stored.trust, TrustLevel::Untrusted);
         assert_eq!(stored.sens, SensitivityLevel::Sensitive);
+    }
+
+    #[tokio::test]
+    async fn resources_read_policy_deny_freezes_ask_refunds_and_allow_commits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canon root");
+        let file = root.join("doc.txt");
+        std::fs::write(&file, "hello").expect("write");
+        let uri = Url::from_file_path(&file).expect("file url").to_string();
+
+        let toml = format!(
+            r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[upstreams.files]
+transport = "stdio"
+command = "echo"
+allowed_roots = ['{}']
+
+[loop_brake]
+max_calls_per_tool = 2
+max_calls_per_agent = 2
+max_refused_per_agent = 3
+freeze_after_refused = 5
+
+[[rules]]
+agent = "reader-agent"
+tools = ["mcp__resources_read", "files__read_file"]
+verdict = "allow"
+
+[[rules]]
+agent = "denied-agent"
+tools = ["mcp__resources_read"]
+verdict = "deny"
+
+[[rules]]
+agent = "ask-agent"
+tools = ["files__read_file"]
+verdict = "allow"
+"#,
+            root.display()
+        );
+        let fetcher = Arc::new(MockResourceFetcher {
+            response: json!({
+                "contents": [{ "uri": uri, "type": "text", "text": "ok" }]
+            }),
+        });
+        let (gate, _store) = make_gate_with_policy(&toml, Some(fetcher)).await;
+
+        // A. Allowed `resources/read` commits cleanly (0 leaked active_reservations) and
+        //    respects `max_calls_per_agent = 2` on the 3rd call.
+        for idx in 0..2 {
+            let reader_ctx = NonToolContext {
+                session_id: format!("sess-allow-{idx}"),
+                agent_id: "reader-agent".to_owned(),
+                user_id: None,
+                task_epoch_id: None,
+            };
+            let out = gate
+                .handle_resources_read(&reader_ctx, Some(&json!({ "uri": uri })))
+                .await
+                .expect("allowed read");
+            assert_eq!(out.verdict, Verdict::Allow);
+            assert_eq!(gate.pdp().active_loop_brake_reservations(), 0);
+        }
+        let third_ctx = NonToolContext {
+            session_id: "sess-allow-2".to_owned(),
+            agent_id: "reader-agent".to_owned(),
+            user_id: None,
+            task_epoch_id: None,
+        };
+        let third_err = gate
+            .handle_resources_read(&third_ctx, Some(&json!({ "uri": uri })))
+            .await
+            .expect_err("3rd allowed read should trip agent loop_brake (Ask fail-closed)");
+        assert_eq!(third_err.verdict, Verdict::Ask);
+        assert_eq!(third_err.error_code, ERROR_CODE_RESOURCE_READ_ASK);
+        assert!(
+            third_err
+                .reasons
+                .iter()
+                .any(|r| r.contains("icy_agent_call_brake")),
+            "{:?}",
+            third_err.reasons
+        );
+        assert_eq!(gate.pdp().active_loop_brake_reservations(), 0);
+
+        // B. Fail-closed `Ask` on `resources/read` refunds action budget so allowed tools still run.
+        let ask_ctx = NonToolContext {
+            session_id: "sess-ask".to_owned(),
+            agent_id: "ask-agent".to_owned(),
+            user_id: None,
+            task_epoch_id: None,
+        };
+        for _ in 0..2 {
+            let err = gate
+                .handle_resources_read(&ask_ctx, Some(&json!({ "uri": uri })))
+                .await
+                .expect_err("Ask resources/read fails closed");
+            assert_eq!(err.verdict, Verdict::Ask);
+            assert_eq!(err.error_code, ERROR_CODE_RESOURCE_READ_ASK);
+            assert_eq!(gate.pdp().active_loop_brake_reservations(), 0);
+        }
+        for _ in 0..2 {
+            let call = icy_types::CanonicalCall {
+                call_id: uuid::Uuid::new_v4(),
+                session_id: "sess-ask".to_owned(),
+                agent_id: "ask-agent".to_owned(),
+                task_id: None,
+                upstream: "files".to_owned(),
+                tool: "read_file".to_owned(),
+                namespaced_tool: "files__read_file".to_owned(),
+                canonical_args: json!({}),
+                canonical_args_sha256: [0u8; 32],
+                resolved_paths: Vec::new(),
+                resolved_urls: Vec::new(),
+                money: None,
+                scope_verified: true,
+                received_at: Utc::now(),
+            };
+            let dec = gate
+                .pdp()
+                .evaluate(&PdpRequest::new(call.clone(), Verdict::Allow))
+                .await
+                .expect("eval allowed tool after ask resources/read");
+            assert_eq!(dec.final_verdict, Verdict::Allow, "{:?}", dec.reasons);
+            gate.pdp().commit_loop_brake(call.call_id).expect("commit");
+        }
+
+        // C. Hammering policy-denied `resources/read` 5 times freezes `denied-agent` (`ICY_FROZEN`).
+        let denied_ctx = NonToolContext {
+            session_id: "sess-deny".to_owned(),
+            agent_id: "denied-agent".to_owned(),
+            user_id: None,
+            task_epoch_id: None,
+        };
+        for _ in 0..5 {
+            let err = gate
+                .handle_resources_read(&denied_ctx, Some(&json!({ "uri": uri })))
+                .await
+                .expect_err("denied read");
+            assert_eq!(err.verdict, Verdict::Deny);
+            assert_eq!(err.error_code, ERROR_CODE_RESOURCE_READ_DENIED);
+            assert_eq!(gate.pdp().active_loop_brake_reservations(), 0);
+        }
+        let frozen_err = gate
+            .handle_resources_read(&denied_ctx, Some(&json!({ "uri": uri })))
+            .await
+            .expect_err("6th call must be frozen");
+        assert_eq!(frozen_err.error_code, "ICY_FROZEN");
+
+        // D. Fetch error on an Allow `resources/read` refunds loop_brake cleanly (0 leaked entries).
+        let (no_fetcher_gate, _) = make_gate_with_policy(&toml, None).await;
+        let fetch_err_ctx = NonToolContext {
+            session_id: "sess-fetch-err".to_owned(),
+            agent_id: "reader-agent".to_owned(),
+            user_id: None,
+            task_epoch_id: None,
+        };
+        for _ in 0..3 {
+            let err = no_fetcher_gate
+                .handle_resources_read(&fetch_err_ctx, Some(&json!({ "uri": uri })))
+                .await
+                .expect_err("DenyAllResourceFetcher returns error");
+            assert_eq!(err.error_code, ERROR_CODE_RESOURCE_FETCH_UNAVAILABLE);
+            assert_eq!(no_fetcher_gate.pdp().active_loop_brake_reservations(), 0);
+        }
     }
 }

@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use chrono::Utc;
-use icy_store_sqlite::{CallOutcome, CallRequest, SqliteStore};
+use chrono::{Duration, Utc};
+use icy_store_sqlite::{CallOutcome, CallRequest, STAGED_ACTION_TTL_HOURS, SqliteStore};
 use icy_types::{HeldActionStatus, StagedActionStatus};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -95,11 +95,17 @@ impl Drop for OpenCall {
 }
 
 /// Finds out what happened to `request`, which must have been read from the store.
+///
+/// When `held_actions_active` is `false` (either `[cloud] held_actions = false` or no
+/// `cloud_verifying_key` is linked), an unused previously-approved pass cannot be executed and is
+/// never reported as `HeldActionStatus::Approved` (while already-executed repeats still accurately
+/// report `Sent` / `ToolError` / `Unknown`).
 pub(crate) async fn record(
     store: &SqliteStore,
     open: &OpenCalls,
     request_id: &str,
     request: &CallRequest,
+    held_actions_active: bool,
 ) -> LocalResult<RequestRecord> {
     let call_id = request.call_id;
     let mut found = RequestRecord {
@@ -122,12 +128,24 @@ pub(crate) async fn record(
                 found.status = None;
                 return Ok(found);
             }
-            status
+            if !held_actions_active && status == HeldActionStatus::Approved {
+                HeldActionStatus::NotSent
+            } else {
+                status
+            }
         } else {
-            match store.get_staged_action(stage_id).await?.map(|a| a.status) {
-                Some(StagedActionStatus::Pending) => HeldActionStatus::Waiting,
-                Some(StagedActionStatus::RejectedByUser) => HeldActionStatus::Rejected,
-                Some(StagedActionStatus::Expired) => HeldActionStatus::Expired,
+            match store.get_staged_action(stage_id).await? {
+                Some(a) if a.status == StagedActionStatus::Pending => {
+                    if a.staged_at + Duration::hours(STAGED_ACTION_TTL_HOURS) <= Utc::now() {
+                        HeldActionStatus::Expired
+                    } else {
+                        HeldActionStatus::Waiting
+                    }
+                }
+                Some(a) if a.status == StagedActionStatus::RejectedByUser => {
+                    HeldActionStatus::Rejected
+                }
+                Some(a) if a.status == StagedActionStatus::Expired => HeldActionStatus::Expired,
                 _ => HeldActionStatus::NotSent,
             }
         }

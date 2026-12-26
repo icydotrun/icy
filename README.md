@@ -157,7 +157,7 @@ team = "inbox"
 
 ### Limits on every agent
 
-An agent that makes more than 30 calls to one tool, or 120 in all, in a minute has to ask. So does one that keeps getting refused, and after 100 refusals in 10 minutes icy freezes it. Change the numbers under `[loop_brake]`; `icy init` writes them out for you as comments.
+An agent that makes more than 30 calls to one tool, or 120 in all, in a minute has to ask. Refused calls and unapproved asks do not use up those call budgets, so a refusal cannot lock out allowed calls. Repeated refusals (including policy denies and when you answer **no**) are counted separately: after 20 refusals in 10 minutes every call asks, and after 100 icy freezes the agent. Unanswered questions when nobody is linked or the relay is down, and calls blocked because the queue of waiting actions is full, do not count as refusals and will not freeze an agent. Change the numbers under `[loop_brake]`; `icy init` writes them out for you as comments. Custom `[[temporal_rules]]` also leave out denied calls by default unless you list `"deny"` in `watch_verdicts`.
 
 ### Watch an agent before you trust it
 
@@ -180,7 +180,7 @@ read_tools = ["mail__list_new", "mail__read_thread"]
 
 ## Answer asks
 
-Pick where your questions go. Until you connect one of these, **every ask is denied**, and so is any ask that nobody answers in time. With a paired service that supports it, unanswered asks can [wait for a later yes](docs/held-actions.md) instead.
+Pick where your questions go. Until you connect one of these (Telegram, Discord, Slack, or a paired cloud service), **every ask is denied** — on both `/mcp` and `/v1/check` / `icy hook` — with `ICY_NO_APPROVER_LINKED` (or `ICY_APPROVAL_RELAY_DISCONNECTED` while a paired relay is offline), and so is any ask that nobody answers in time. You can change `[gateway] on_no_approver` from `"deny"` (default) to `"stage"` (holds up to `fatigue_cap_15m` open staged actions per session and 256 globally before returning `ICY_STAGED_QUEUE_FULL`) or `"wait"` (requires `[cloud] enabled = true`; waits for the relay to reconnect). With a paired service that supports it, held asks can [wait for a later yes](docs/held-actions.md) instead.
 
 ### Telegram, with your own bot
 
@@ -281,6 +281,17 @@ private_tools = ["read_email", "search_emails"]   # or ["*"] for all of them
 
 A tool with a name like `fetch` or `search` stays untrusted even then.
 
+icy asks on its own when an agent has read both outside text and private data. For outside text alone, list the tools that should ask, such as ones whose changes are hard to undo:
+
+```toml
+[upstreams.site]
+transport = "http"
+url = "http://127.0.0.1:9104/mcp"
+ask_after_outside_text = ["publish"]   # or ["*"] for all of them
+```
+
+They then ask once the agent or its team has read outside text, even if a rule allows them.
+
 An agent can't drop what it has read by opening a new session. When you've restarted an agent and want it to start fresh, run `icy clear-labels --agent claude-code`. It needs the admin password, like `icy unfreeze`. Files the agent wrote keep their labels. An agent set up with `trusted_harness = true` starts each session fresh by itself, so only use that for a program that keeps its sessions apart.
 
 ### Optional text
@@ -311,6 +322,7 @@ Stop icy and copy `icy.db`, `icy.toml` and your `~/.icy` folder first: an older 
 | `icy init` | Write a starter `icy.toml` and print an agent key |
 | `icy up` | Check the rules and start the gateway on `127.0.0.1:8737` |
 | `icy freeze` / `icy unfreeze` | Stop or resume every agent, or one of them |
+| `icy staged clear` | Clear one waiting staged action (`<stage_id>`) or all of them (`--all`); needs the admin password |
 | `icy hook` | Check a built-in tool call from Claude Code, Cursor or Hermes |
 | `icy log local` | Show recent decisions and results, and why each refused call was refused |
 | `icy audit verify` | Check that nobody changed the log. See [signed receipts](docs/receipts.md) |

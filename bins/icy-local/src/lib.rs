@@ -71,10 +71,10 @@ pub use icy_vault::{
 pub use crate::cli::{
     Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, IncidentCommand,
     InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
-    ToolsCommand, build_incident_filter, execute_cli, format_init_output, generate_agent_token,
-    run_auditd_once, run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init,
-    run_init_with_options, run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn,
-    run_pin_refresh, run_selftest, run_up,
+    StagedCommand, ToolsCommand, build_incident_filter, execute_cli, format_init_output,
+    generate_agent_token, run_auditd_once, run_doctor, run_dream_list, run_dream_run,
+    run_freeze_command, run_init, run_init_with_options, run_log_local, run_login, run_mcp_admin,
+    run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest, run_staged_clear, run_up,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
@@ -89,10 +89,12 @@ pub use crate::freeze::{
     FREEZE_STATE_FILENAME, FreezeEntry, FreezeLatch, FreezeMatch, FreezeNotification, FreezeSource,
 };
 pub use crate::gateway::{
-    CheckRequest, CheckResponse, ERROR_CODE_ACTION_STAGED, ERROR_CODE_CANARY_TRIPPED,
-    ERROR_CODE_RECORD_FAILED, ERROR_CODE_SEALED_HANDLE_SINK_DENIED,
+    CheckRequest, CheckResponse, ERROR_CODE_ACTION_STAGED, ERROR_CODE_APPROVAL_RELAY_DISCONNECTED,
+    ERROR_CODE_CANARY_TRIPPED, ERROR_CODE_NO_APPROVER_LINKED, ERROR_CODE_RECORD_FAILED,
+    ERROR_CODE_SEALED_HANDLE_SINK_DENIED, ERROR_CODE_STAGED_QUEUE_FULL,
     ERROR_CODE_UPSTREAM_NOT_ALLOWED, ERROR_CODE_WATCH_ONLY, Gateway, GatewayHealth, GatewayOptions,
-    GatewayRuntimeHandle, GatewaySseEvent, ToolCallInput, ToolCallOutcome, WatchOnlyRecord,
+    GatewayRuntimeHandle, GatewaySseEvent, MAX_PENDING_STAGED_ACTIONS_GLOBAL, ToolCallInput,
+    ToolCallOutcome, WatchOnlyRecord,
 };
 pub use crate::hook::{
     DEFAULT_HOOK_GATEWAY_URL, DEFAULT_HOOK_TIMEOUT, HOOK_EXIT_ALLOW, HOOK_EXIT_BLOCKED,
@@ -152,8 +154,8 @@ pub use crate::pin_update::{
 };
 pub use crate::policy_sync::{apply_policy_sync_frame, apply_policy_sync_frame_with_id};
 pub use crate::relay::{
-    RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, decode_cloud_frame,
-    encode_device_frame, reconnect_backoff_ms, validate_relay_url,
+    RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, RelayWaitOutcome,
+    decode_cloud_frame, encode_device_frame, reconnect_backoff_ms, validate_relay_url,
 };
 pub use crate::replay::{
     DEFAULT_REPLAY_MAX_ROWS, HARD_MAX_REPLAY_ROWS, MAX_REPLAY_ESCAPED_NAME_CHARS,
@@ -171,8 +173,8 @@ pub use crate::selftest::{
 };
 pub use crate::server::{
     AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
-    DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MAX_BODY_BYTES, ServerConfig, bind_and_serve, build_router,
-    serve_on_listener,
+    AdminStagedClearRequest, AdminStagedClearResponse, DEFAULT_KEEPALIVE_INTERVAL,
+    DEFAULT_MAX_BODY_BYTES, ServerConfig, bind_and_serve, build_router, serve_on_listener,
 };
 #[cfg(unix)]
 pub use crate::server::{bind_and_serve_unix, serve_on_unix_listener};

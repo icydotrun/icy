@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
 use icy_approve::{
-    ApprovalController, CoalesceKey, DEFAULT_MAX_LEASES, LeaseAuthPolicy, LeaseStore,
-    RegisterOutcome, ResolutionReason, StatePreconditionVerifier, ThreadCountOracle,
+    ApprovalController, ApprovalResolution, CoalesceKey, DEFAULT_MAX_LEASES, LeaseAuthPolicy,
+    LeaseStore, RegisterOutcome, ResolutionReason, StatePreconditionVerifier, ThreadCountOracle,
     build_approval_event, capture_file_sha256_precondition, capture_git_head_precondition,
     compute_approval_body_sha256, enforce_monotone_floor, sign_auth_challenge,
     verify_and_transition_staged_action, verify_freeze_command_frame, verify_policy_sync_frame,
@@ -27,7 +27,7 @@ use icy_canon::{
     CanonRequest, FsConfinement, Ring0Canonicalizer, SpendPolicy, SpendWindowTracker, UrlGuard,
     UrlGuardPolicy, ValidatedJsonRpcFrame, canonical_json_sha256, hex_encode_32, is_startup_path,
 };
-use icy_config::{CanaryTokensConfig, CompiledPolicyBundle, runs_commands};
+use icy_config::{CanaryTokensConfig, CompiledPolicyBundle, NoApproverBehavior, runs_commands};
 use icy_decider::OwnerApprovalReset;
 use icy_intent::{
     BackTranslation, CedarEvalContext, CompiledSessionPolicy, IntentCompiler, IntentError,
@@ -68,7 +68,9 @@ use crate::pin_update::{
     verify_pin_approval_decision,
 };
 use crate::policy_sync::{PolicySyncOrder, apply_policy_sync_frame_with_id};
-use crate::relay::{RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle};
+use crate::relay::{
+    RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, RelayWaitOutcome,
+};
 use crate::requests::{
     self, ERROR_CODE_DUPLICATE_REQUEST, ERROR_CODE_REQUEST_ID_REUSED, OpenCall, OpenCalls,
     RequestRecord,
@@ -89,9 +91,25 @@ pub const ERROR_CODE_SEALED_HANDLE_SINK_DENIED: &str = "ICY_SEALED_HANDLE_SINK_D
 /// Error code emitted when an outbound tool call trips a planted canary token.
 pub const ERROR_CODE_CANARY_TRIPPED: &str = "ICY_CANARY_TRIPPED";
 
-/// Error code emitted when an `ASK` times out with `on_ask_timeout = "stage"` and is demoted
-/// into the Morning Outbox (`staged_actions`).
+/// Error code emitted when an `ASK` times out with `on_ask_timeout = "stage"` or cannot reach an
+/// approver with `on_no_approver = "stage"` and is demoted into the Morning Outbox (`staged_actions`).
 pub const ERROR_CODE_ACTION_STAGED: &str = "ICY_ACTION_STAGED";
+
+/// Error code emitted when an `ASK` requires owner approval but no direct channel or linked
+/// cloud verifying key is configured (`on_no_approver = "deny"`, or fail-closed runtime guard
+/// under `"wait"`).
+pub const ERROR_CODE_NO_APPROVER_LINKED: &str = "ICY_NO_APPROVER_LINKED";
+
+/// Error code emitted when an `ASK` requires owner approval but the outbound approval relay is
+/// disconnected or disabled (and no direct channel such as Telegram/Slack/Discord is active).
+pub const ERROR_CODE_APPROVAL_RELAY_DISCONNECTED: &str = "ICY_APPROVAL_RELAY_DISCONNECTED";
+
+/// Error code emitted when `gateway.on_no_approver = "stage"` refuses to stage additional calls
+/// because the per-session (`fatigue_cap_15m`) or global pending outbox cap is full.
+pub const ERROR_CODE_STAGED_QUEUE_FULL: &str = "ICY_STAGED_QUEUE_FULL";
+
+/// Hard device-wide ceiling on pending rows in `staged_actions` under `on_no_approver = "stage"`.
+pub const MAX_PENDING_STAGED_ACTIONS_GLOBAL: u64 = 256;
 
 /// Reason recorded when a call repeats one whose result never came back.
 const REPEATS_UNANSWERED: &str = "repeats_unanswered_call";
@@ -360,6 +378,159 @@ pub struct CheckResponse {
     /// is `Ask` and this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_by: Option<String>,
+    /// Morning Outbox `stage_id` when `gateway.on_no_approver = "stage"` holds an unapprovable
+    /// call for later review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<Uuid>,
+    /// Owner-facing explanation when an `ASK` is denied or staged due to missing/disconnected
+    /// approval channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Reason a live `ASK` cannot immediately dispatch to an approver.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ApproverUnavailable {
+    /// Neither a direct approval channel (Telegram/Slack/Discord) nor a `cloud_verifying_key` is
+    /// linked to this device.
+    NoApproverLinked,
+    /// A cloud verifying key is linked (and no direct channel is configured), but the outbound
+    /// approval relay is disabled or disconnected.
+    RelayDisconnected,
+}
+
+impl ApproverUnavailable {
+    const fn reason_code(self) -> &'static str {
+        match self {
+            Self::NoApproverLinked => "missing_cloud_verifying_key",
+            Self::RelayDisconnected => "relay_disconnected",
+        }
+    }
+
+    const fn stage_reason(self) -> &'static str {
+        match self {
+            Self::NoApproverLinked => "no_approver_staged",
+            Self::RelayDisconnected => "relay_disconnected_staged",
+        }
+    }
+
+    const fn error_code(self) -> &'static str {
+        match self {
+            Self::NoApproverLinked => ERROR_CODE_NO_APPROVER_LINKED,
+            Self::RelayDisconnected => ERROR_CODE_APPROVAL_RELAY_DISCONNECTED,
+        }
+    }
+
+    fn deny_message(self) -> String {
+        match self {
+            Self::NoApproverLinked => {
+                "Approval required, but no approver is linked to this device (no Telegram/Slack/Discord \
+                 channel and no cloud verifying key); call denied fail-closed. Connect Telegram, Slack, \
+                 Discord, or `icy login`, or set `gateway.on_no_approver = \"stage\"` to hold calls for \
+                 later review."
+                    .to_owned()
+            }
+            Self::RelayDisconnected => {
+                "Approval required, but the approval relay is disconnected; call denied fail-closed. \
+                 Reconnect the approval relay, or set `gateway.on_no_approver = \"stage\"` \
+                 (or `\"wait\"` when an approver is linked) to hold calls until an approver is reachable."
+                    .to_owned()
+            }
+        }
+    }
+
+    fn wait_refused_message(self) -> String {
+        match self {
+            Self::NoApproverLinked => {
+                "Approval required, but no approver is linked to this device (missing cloud verifying key); \
+                 cannot wait for a signed decision without a linked approver key, so call denied fail-closed. \
+                 Link an approver with `icy login`, or set `gateway.on_no_approver = \"stage\"` to hold calls \
+                 for later review."
+                    .to_owned()
+            }
+            Self::RelayDisconnected => {
+                "Approval required, but the cloud approval relay is disabled; cannot wait for relay reconnect, \
+                 so call denied fail-closed. Enable `[cloud]` and link an approver with `icy login`, or set \
+                 `gateway.on_no_approver = \"stage\"`."
+                    .to_owned()
+            }
+        }
+    }
+
+    fn staged_message(self, stage_id: Uuid) -> String {
+        match self {
+            Self::NoApproverLinked => format!(
+                "Approval required, but no approver is linked to this device; action held in Morning Outbox \
+                 (stage_id={stage_id}). Link an approver with `icy login` and review staged actions."
+            ),
+            Self::RelayDisconnected => format!(
+                "Approval required, but the approval relay is disconnected; action held in Morning Outbox \
+                 (stage_id={stage_id}). Reconnect the approval relay and review staged actions."
+            ),
+        }
+    }
+
+    fn wait_check_message(self) -> String {
+        match self {
+            Self::NoApproverLinked => self.wait_refused_message(),
+            Self::RelayDisconnected => {
+                "Approval required, but the approval relay is currently disconnected; \
+                 reconnect the approval relay so the owner can approve this action."
+                    .to_owned()
+            }
+        }
+    }
+}
+
+enum PendingDispatchFailure {
+    Frozen { reason: String },
+    SessionPaused { reason: String },
+    RelayDisconnected { error_code: String, message: String },
+    RelaySendFailed { detail: String },
+}
+
+enum StageNoApproverFailure {
+    QueueFull {
+        reason_code: String,
+        message: String,
+    },
+    PersistOrRedaction {
+        reason_code: String,
+        message: String,
+    },
+}
+
+/// RAII guard that fails closed an undispatched pending approval if the leader future is dropped
+/// before dispatch succeeds, preventing orphaned `pending` / `in_flight_by_key` entries from
+/// hanging coalesced followers or post-reconnect retries.
+struct UndispatchedApprovalGuard {
+    approvals: Arc<ApprovalController>,
+    call_id: Uuid,
+    armed: bool,
+}
+
+impl UndispatchedApprovalGuard {
+    fn new(approvals: Arc<ApprovalController>, call_id: Uuid) -> Self {
+        Self {
+            approvals,
+            call_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UndispatchedApprovalGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .approvals
+                .record_terminal_deny(self.call_id, Utc::now());
+        }
+    }
 }
 
 /// Tracks active sessions that hold sealed secret handles so `Global`/`Device`/`Agent`/`Session`
@@ -1056,6 +1227,8 @@ pub struct Gateway {
     leases: Arc<LeaseStore>,
     pin_updates: Arc<PinUpdateRegistry>,
     staged_timeout_cache: Mutex<HashMap<Uuid, Uuid>>,
+    stage_lock: tokio::sync::Mutex<()>,
+    session_paused_tx: broadcast::Sender<String>,
     intent_compiler: Arc<IntentCompiler>,
     session_intents: Arc<RwLock<HashMap<String, Arc<CompiledSessionPolicy>>>>,
     sealed_vault: Arc<SealedVault>,
@@ -1192,6 +1365,7 @@ impl Gateway {
         let decider: Arc<dyn SemanticDecider> =
             options.decider.unwrap_or_else(|| Arc::new(NoopDecider));
         let (sse_tx, _) = broadcast::channel(SSE_CHANNEL_CAPACITY);
+        let (session_paused_tx, _) = broadcast::channel(64);
 
         let telegram = options.telegram.map(Arc::new);
         let telegram_task = telegram.as_ref().map(|t| t.spawn(Arc::clone(&approvals)));
@@ -1227,7 +1401,8 @@ impl Gateway {
                     relay_cfg.max_backoff_ms = max_ms;
                 }
 
-                let held_channel = cfg.held_actions.then(mpsc::unbounded_channel);
+                let held_channel = (cfg.held_actions && options.cloud_verifying_key.is_some())
+                    .then(mpsc::unbounded_channel);
                 held_reports = held_channel.as_ref().map(|(tx, _)| tx.clone());
 
                 let handler = Arc::new(GatewayRelayHandler {
@@ -1297,6 +1472,8 @@ impl Gateway {
             leases,
             pin_updates,
             staged_timeout_cache: Mutex::new(HashMap::new()),
+            stage_lock: tokio::sync::Mutex::new(()),
+            session_paused_tx,
             intent_compiler,
             session_intents,
             sealed_vault,
@@ -1337,6 +1514,11 @@ impl Gateway {
                 discord_task,
             },
         ))
+    }
+
+    /// Whether held-action persistence, reporting, status queries, and retries are active.
+    fn held_actions_active(&self) -> bool {
+        self.held_reports.is_some() && self.cloud_verifying_key.is_some()
     }
 
     /// Whether questions go to a channel the owner runs, with no need for the cloud relay.
@@ -2031,7 +2213,15 @@ impl Gateway {
 
     /// Evaluates `req` for its own agent and again for every agent it answers to. The strictest
     /// verdict wins, so a worker can never do more than the agent that started it.
-    async fn evaluate_with_ancestors(&self, req: &PdpRequest) -> Result<PdpDecision, PdpError> {
+    ///
+    /// Guards every loop-brake reservation created for `req.call.call_id` (both the agent and any
+    /// ancestors) with a single RAII [`icy_pdp::LoopBrakeGuard`] so client disconnects, async
+    /// cancellations, or downstream refusals never leak `active_reservations`.
+    async fn evaluate_with_ancestors(
+        &self,
+        req: &PdpRequest,
+    ) -> Result<(PdpDecision, icy_pdp::LoopBrakeGuard), PdpError> {
+        let lb_guard = self.pdp.guard_loop_brake(req.call.call_id);
         let mut decision = self.pdp.evaluate(req).await?;
         for ancestor in self.ancestors(&req.call.agent_id) {
             let mut as_ancestor = req.clone();
@@ -2048,7 +2238,7 @@ impl Gateway {
             decision.spend_exceeded |= limit.spend_exceeded;
             decision.new_payee |= limit.new_payee;
         }
-        Ok(decision)
+        Ok((decision, lb_guard))
     }
 
     /// Re-verifies upstream tool pins and returns tools filtered by
@@ -2145,8 +2335,14 @@ impl Gateway {
                 return Ok(None);
             };
             let same = earlier.request_sha256 == request.request_sha256;
-            let record =
-                requests::record(&self.store, &self.open_calls, request_id, &earlier).await?;
+            let record = requests::record(
+                &self.store,
+                &self.open_calls,
+                request_id,
+                &earlier,
+                self.held_actions_active(),
+            )
+            .await?;
             Ok::<_, LocalError>(Some((same, record)))
         }
         .await;
@@ -2238,9 +2434,15 @@ impl Gateway {
         request_id: &str,
     ) -> LocalResult<Option<RequestRecord>> {
         match self.store.call_request(agent_id, request_id).await? {
-            Some(request) => requests::record(&self.store, &self.open_calls, request_id, &request)
-                .await
-                .map(Some),
+            Some(request) => requests::record(
+                &self.store,
+                &self.open_calls,
+                request_id,
+                &request,
+                self.held_actions_active(),
+            )
+            .await
+            .map(Some),
             None => Ok(None),
         }
     }
@@ -2556,8 +2758,8 @@ impl Gateway {
             pdp_req = pdp_req.with_memory_keys_read(extracted.memory_keys_read.clone());
         }
 
-        let mut pdp_decision = match self.evaluate_with_ancestors(&pdp_req).await {
-            Ok(dec) => dec,
+        let (mut pdp_decision, lb_guard) = match self.evaluate_with_ancestors(&pdp_req).await {
+            Ok(res) => res,
             Err(err) => {
                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                 let taint_state = self
@@ -2731,6 +2933,9 @@ impl Gateway {
                         let effective_decider = dec_out
                             .verdict
                             .compose(dec_out.second_judge_verdict.unwrap_or(Verdict::Allow));
+                        if effective_decider == Verdict::Deny {
+                            reasons.push("decider_denied".to_owned());
+                        }
                         if effective_decider >= Verdict::Ask {
                             decider_escalated_ask = true;
                         }
@@ -2747,6 +2952,7 @@ impl Gateway {
                                 &storm_reason,
                                 Utc::now(),
                             );
+                            let _ = self.session_paused_tx.send(call.session_id.clone());
                             self.relay
                                 .send_session_paused(call.session_id.clone(), storm_reason.clone());
                             reasons.push(format!("decider_storm_paused:{storm_reason}"));
@@ -2799,6 +3005,11 @@ impl Gateway {
             }
 
             if composed != Verdict::Deny {
+                if composed == Verdict::Allow {
+                    let _ = lb_guard.commit();
+                } else {
+                    let _ = lb_guard.refund();
+                }
                 reasons.push(watch_only_reason(composed).to_owned());
                 let mut outcome = self
                     .commit_and_return(
@@ -2856,15 +3067,26 @@ impl Gateway {
             // nobody is asked again. A denial above still wins and leaves the yes unused.
             Verdict::Allow | Verdict::Ask if input.stage_id.is_some() => {
                 let stage_id = input.stage_id.unwrap_or_default();
-                let checked =
+                let usable = self.held_reports.is_some() && self.cloud_verifying_key.is_some();
+                // Before the freeze check, so that a freeze that starts meanwhile still counts.
+                let checked = if usable {
                     held::check_pass(&self.store, &self.pass_guard(), stage_id, &call, Utc::now())
-                        .await;
+                        .await
+                } else {
+                    Err(PassRefusal {
+                        code: held::ERROR_CODE_PASS_NOT_APPROVED,
+                        reason:
+                            "not sent: held-action retries are disabled or no approver is linked"
+                                .to_owned(),
+                    })
+                };
                 final_verdict = Verdict::Deny;
                 if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
                     reasons.push("freeze_latch_active".to_owned());
+                    step6_error_code = Some("ICY_FROZEN".to_owned());
                     denial_reason = Some(freeze_match.reason());
                     // Being offline isn't the owner changing their mind, so a yes stays usable.
-                    if checked.is_ok() && freeze_match.source != FreezeSource::Offline {
+                    if freeze_match.source != FreezeSource::Offline {
                         let scopes = with_workers(&self.agent_parents, &freeze_match.scope);
                         cancel_passes(
                             &self.store,
@@ -2942,6 +3164,7 @@ impl Gateway {
                 if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id) {
                     let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                     final_verdict = Verdict::Deny;
+                    step6_error_code = Some("ICY_FROZEN".to_owned());
                     reasons.push("freeze_latch_active".to_owned());
                     denial_reason = Some(freeze_match.reason());
                 } else {
@@ -2980,6 +3203,7 @@ impl Gateway {
                                     Utc::now(),
                                 )
                             };
+                            let on_no_approver = self.pdp.bundle().config.gateway.on_no_approver;
                             if let Some(m) = lease_match {
                                 allowed = true;
                                 approved_by =
@@ -3019,13 +3243,23 @@ impl Gateway {
                                                     "Rule-of-Two escalation staged in Morning Outbox (stage_id={sid})"
                                                 ));
                                             }
-                                            Err(err) => {
+                                            Err(StageNoApproverFailure::QueueFull {
+                                                reason_code,
+                                                message,
+                                            }) => {
                                                 final_verdict = Verdict::Deny;
-                                                let msg = format!(
-                                                    "failed to stage Rule-of-Two action (fail-closed): {err}"
-                                                );
-                                                reasons.push("stage_persist_error".to_owned());
-                                                denial_reason = Some(msg);
+                                                step6_error_code =
+                                                    Some(ERROR_CODE_STAGED_QUEUE_FULL.to_owned());
+                                                reasons.push(reason_code);
+                                                denial_reason = Some(message);
+                                            }
+                                            Err(StageNoApproverFailure::PersistOrRedaction {
+                                                reason_code,
+                                                message,
+                                            }) => {
+                                                final_verdict = Verdict::Deny;
+                                                reasons.push(reason_code);
+                                                denial_reason = Some(message);
                                             }
                                         }
                                     }
@@ -3037,22 +3271,75 @@ impl Gateway {
                                         ));
                                     }
                                 }
-                            } else if !self.asks_directly() && self.cloud_verifying_key.is_none() {
-                                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
-                                final_verdict = Verdict::Deny;
-                                let msg =
-                                    "approval required (Ask) but no cloud_verifying_key is configured; failing closed to Deny"
-                                        .to_owned();
-                                reasons.push("missing_cloud_verifying_key".to_owned());
-                                denial_reason = Some(msg);
-                            } else if !self.asks_directly() && !self.relay.is_connected() {
-                                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
-                                final_verdict = Verdict::Deny;
-                                let msg =
-                                "approval required (Ask) but outbound WSS relay is disconnected; failing closed to Deny"
-                                    .to_owned();
-                                reasons.push("relay_disconnected".to_owned());
-                                denial_reason = Some(msg);
+                            } else if let Some(unavailable) = self.approver_unavailable()
+                                && !self.should_wait_for_relay(unavailable, on_no_approver)
+                            {
+                                match on_no_approver {
+                                    NoApproverBehavior::Deny | NoApproverBehavior::Wait => {
+                                        let _ = self
+                                            .approvals
+                                            .record_terminal_deny(call_id, Utc::now());
+                                        final_verdict = Verdict::Deny;
+                                        let msg = if on_no_approver == NoApproverBehavior::Wait {
+                                            unavailable.wait_refused_message()
+                                        } else {
+                                            unavailable.deny_message()
+                                        };
+                                        step6_error_code =
+                                            Some(unavailable.error_code().to_owned());
+                                        reasons.push(unavailable.reason_code().to_owned());
+                                        self.emit_no_approver_sse(
+                                            call_id,
+                                            &call.namespaced_tool,
+                                            unavailable,
+                                            "denied",
+                                            &msg,
+                                        );
+                                        denial_reason = Some(msg);
+                                    }
+                                    NoApproverBehavior::Stage => match self
+                                        .stage_no_approver_action(
+                                            call_id,
+                                            &call,
+                                            &pdp_decision,
+                                            unavailable,
+                                        )
+                                        .await
+                                    {
+                                        Ok((sid, stage_reason_entry, stage_msg)) => {
+                                            final_verdict = composed;
+                                            staged_id = Some(sid);
+                                            step6_error_code =
+                                                Some(ERROR_CODE_ACTION_STAGED.to_owned());
+                                            reasons.push(stage_reason_entry);
+                                            denial_reason = Some(stage_msg);
+                                        }
+                                        Err(StageNoApproverFailure::QueueFull {
+                                            reason_code,
+                                            message,
+                                        }) => {
+                                            let _ = self
+                                                .approvals
+                                                .record_terminal_deny(call_id, Utc::now());
+                                            final_verdict = Verdict::Deny;
+                                            step6_error_code =
+                                                Some(ERROR_CODE_STAGED_QUEUE_FULL.to_owned());
+                                            reasons.push(reason_code);
+                                            denial_reason = Some(message);
+                                        }
+                                        Err(StageNoApproverFailure::PersistOrRedaction {
+                                            reason_code,
+                                            message,
+                                        }) => {
+                                            let _ = self
+                                                .approvals
+                                                .record_terminal_deny(call_id, Utc::now());
+                                            final_verdict = Verdict::Deny;
+                                            reasons.push(reason_code);
+                                            denial_reason = Some(message);
+                                        }
+                                    },
+                                }
                             } else {
                                 let now = Utc::now();
                                 let prepared_event = self.owner_event(&call, &pdp_decision, now);
@@ -3079,6 +3366,8 @@ impl Gateway {
                                         session_paused_frame,
                                         ..
                                     }) => {
+                                        let _ =
+                                            self.session_paused_tx.send(call.session_id.clone());
                                         if newly_paused
                                             && let DeviceToCloud::SessionPaused {
                                                 session_id,
@@ -3092,6 +3381,10 @@ impl Gateway {
                                         denial_reason = Some(summary);
                                     }
                                     Ok(RegisterOutcome::Pending { event, .. }) => {
+                                        let mut undispatched_guard = UndispatchedApprovalGuard::new(
+                                            Arc::clone(&self.approvals),
+                                            call_id,
+                                        );
                                         let event_body_sha256 = event.body_sha256;
                                         let guard = self.coalesced_exec.join(call_id);
                                         // Close race window if a freeze arrived concurrently before dispatch.
@@ -3101,151 +3394,247 @@ impl Gateway {
                                             let _ = self
                                                 .approvals
                                                 .deny_all_pending_for_freeze(&freeze_match.scope);
+                                            undispatched_guard.disarm();
                                             final_verdict = Verdict::Deny;
+                                            step6_error_code = Some("ICY_FROZEN".to_owned());
                                             reasons.push("freeze_latch_active".to_owned());
                                             denial_reason = Some(freeze_match.reason());
-                                        } else if let Err(send_err) =
-                                            self.dispatch_approval(&call.agent_id, event).await
-                                        {
-                                            if self.asks_directly() {
-                                                let _ = self
-                                                    .approvals
-                                                    .record_terminal_deny(call_id, Utc::now());
-                                            } else {
-                                                let _ =
-                                                    self.approvals.deny_all_pending_on_disconnect();
-                                            }
-                                            final_verdict = Verdict::Deny;
-                                            reasons.push("relay_send_failed".to_owned());
-                                            denial_reason = Some(send_err.to_string());
                                         } else {
-                                            let raw_res = self
-                                                .approvals
-                                                .await_decision(
+                                            match self
+                                                .dispatch_pending_approval(
                                                     call_id,
-                                                    Duration::from_secs(self.approval_timeout_secs),
+                                                    &call,
+                                                    event,
+                                                    on_no_approver,
+                                                    &mut undispatched_guard,
+                                                    &mut reasons,
                                                 )
-                                                .await;
-                                            let res = enforce_monotone_floor(composed, raw_res);
-
-                                            // Final freeze check right before forwarding to upstream.
-                                            if let Some(freeze_match) =
-                                                self.freeze_check(&call.agent_id, &call.session_id)
+                                                .await
                                             {
-                                                final_verdict = Verdict::Deny;
-                                                reasons.push("freeze_latch_active".to_owned());
-                                                denial_reason = Some(freeze_match.reason());
-                                            } else if res.is_allowed() {
-                                                allowed = true;
-                                                approved_by = res.approved_by;
-                                                if res.reason == ResolutionReason::OwnerApproved
-                                                    && let Some(ref owner) = approved_by
-                                                {
-                                                    if let Some(grant) = res.grant.clone() {
-                                                        match self.leases.register_lease_for_call(
-                                                            &call,
-                                                            runs_commands(
-                                                                &call.namespaced_tool,
-                                                                &call.canonical_args,
-                                                            ),
-                                                            owner.clone(),
-                                                            pdp_decision.taint_state.clone(),
-                                                            grant,
-                                                            Utc::now(),
-                                                        ) {
-                                                            Ok(true) => {
-                                                                reasons.push(
-                                                                    "approval_lease_registered"
+                                                Err(PendingDispatchFailure::Frozen { reason }) => {
+                                                    final_verdict = Verdict::Deny;
+                                                    step6_error_code =
+                                                        Some("ICY_FROZEN".to_owned());
+                                                    reasons.push("freeze_latch_active".to_owned());
+                                                    denial_reason = Some(reason);
+                                                }
+                                                Err(PendingDispatchFailure::SessionPaused {
+                                                    reason,
+                                                }) => {
+                                                    final_verdict = Verdict::Deny;
+                                                    reasons.push(
+                                                        "session_paused_fail_closed".to_owned(),
+                                                    );
+                                                    denial_reason = Some(reason);
+                                                }
+                                                Err(
+                                                    PendingDispatchFailure::RelayDisconnected {
+                                                        error_code,
+                                                        message,
+                                                    },
+                                                ) => {
+                                                    final_verdict = Verdict::Deny;
+                                                    step6_error_code = Some(error_code);
+                                                    reasons.push("relay_disconnected".to_owned());
+                                                    denial_reason = Some(message);
+                                                }
+                                                Err(PendingDispatchFailure::RelaySendFailed {
+                                                    detail,
+                                                }) => {
+                                                    final_verdict = Verdict::Deny;
+                                                    reasons.push("relay_send_failed".to_owned());
+                                                    denial_reason = Some(detail);
+                                                }
+                                                Ok(raw_res) => {
+                                                    let res =
+                                                        enforce_monotone_floor(composed, raw_res);
+
+                                                    // Final freeze & session-pause checks right before forwarding to upstream.
+                                                    if let Some(freeze_match) = self.freeze_check(
+                                                        &call.agent_id,
+                                                        &call.session_id,
+                                                    ) {
+                                                        final_verdict = Verdict::Deny;
+                                                        step6_error_code =
+                                                            Some("ICY_FROZEN".to_owned());
+                                                        reasons
+                                                            .push("freeze_latch_active".to_owned());
+                                                        denial_reason = Some(freeze_match.reason());
+                                                    } else if !matches!(
+                                                        self.approvals
+                                                            .is_session_paused(&call.session_id),
+                                                        Ok(false)
+                                                    ) {
+                                                        final_verdict = Verdict::Deny;
+                                                        reasons.push(
+                                                            "session_paused_fail_closed".to_owned(),
+                                                        );
+                                                        denial_reason = Some(
+                                                            "session is auto-paused due to prior fatigue cap or decider storm"
+                                                                .to_owned(),
+                                                        );
+                                                    } else if res.is_allowed() {
+                                                        if !self.asks_directly()
+                                                            && self.cloud_verifying_key.is_none()
+                                                        {
+                                                            let _ = self
+                                                                .approvals
+                                                                .record_terminal_deny(
+                                                                    call_id,
+                                                                    Utc::now(),
+                                                                );
+                                                            final_verdict = Verdict::Deny;
+                                                            step6_error_code = Some(
+                                                                ERROR_CODE_NO_APPROVER_LINKED
+                                                                    .to_owned(),
+                                                            );
+                                                            reasons.push(
+                                                                "missing_cloud_verifying_key"
+                                                                    .to_owned(),
+                                                            );
+                                                            denial_reason = Some(
+                                                                ApproverUnavailable::NoApproverLinked
+                                                                    .deny_message(),
+                                                            );
+                                                        } else {
+                                                            allowed = true;
+                                                            approved_by = res.approved_by;
+                                                            if res.reason
+                                                                == ResolutionReason::OwnerApproved
+                                                                && let Some(ref owner) = approved_by
+                                                            {
+                                                                if let Some(grant) =
+                                                                    res.grant.clone()
+                                                                {
+                                                                    match self
+                                                                        .leases
+                                                                        .register_lease_for_call(
+                                                                        &call,
+                                                                        runs_commands(
+                                                                            &call.namespaced_tool,
+                                                                            &call.canonical_args,
+                                                                        ),
+                                                                        owner.clone(),
+                                                                        pdp_decision
+                                                                            .taint_state
+                                                                            .clone(),
+                                                                        grant,
+                                                                        Utc::now(),
+                                                                    ) {
+                                                                        Ok(true) => {
+                                                                            reasons.push(
+                                                                                "approval_lease_registered"
+                                                                                    .to_owned(),
+                                                                            );
+                                                                        }
+                                                                        Ok(false) => {}
+                                                                        Err(err) => {
+                                                                            tracing::warn!(
+                                                                                session_id = %call.session_id,
+                                                                                call_id = %res.call_id,
+                                                                                error = %err,
+                                                                                "rejected approval grant during lease registration (fail-closed)"
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                let reset = OwnerApprovalReset {
+                                                                    approved_by: owner.clone(),
+                                                                    call_id: res.call_id,
+                                                                    families: None,
+                                                                };
+                                                                if let Err(err) = self
+                                                                    .decider
+                                                                    .reset_on_owner_approval(
+                                                                        &call.session_id,
+                                                                        &reset,
+                                                                    )
+                                                                {
+                                                                    tracing::warn!(
+                                                                        session_id = %call.session_id,
+                                                                        call_id = %res.call_id,
+                                                                        error = %err,
+                                                                        "failed to reset decider CUSUM on verified owner approval"
+                                                                    );
+                                                                }
+                                                            }
+                                                            coalesced_exec_guard = Some(guard);
+                                                            // Preserve strict AuditRow monotonicity:
+                                                            // final_verdict >= max(ring0, pdp, second_judge) == Ask,
+                                                            // with `approved_by = Some(decided_by)` recording owner approval.
+                                                            final_verdict = composed;
+                                                            reasons
+                                                                .push("owner_approved".to_owned());
+                                                        }
+                                                    } else if matches!(
+                                                        res.reason,
+                                                        ResolutionReason::TimedOut
+                                                            | ResolutionReason::Expired
+                                                    ) && self
+                                                        .pdp
+                                                        .bundle()
+                                                        .config
+                                                        .gateway
+                                                        .on_ask_timeout
+                                                        == AskTimeoutBehavior::Stage
+                                                    {
+                                                        match self
+                                                            .stage_timed_out_ask(
+                                                                call_id,
+                                                                &call,
+                                                                event_body_sha256,
+                                                                &pdp_decision.provenance,
+                                                                &pdp_decision.taint_state,
+                                                            )
+                                                            .await
+                                                        {
+                                                            Ok(sid) => {
+                                                                final_verdict = composed;
+                                                                staged_id = Some(sid);
+                                                                step6_error_code = Some(
+                                                                    ERROR_CODE_ACTION_STAGED
                                                                         .to_owned(),
                                                                 );
+                                                                reasons.push(format!(
+                                                                    "ask_timeout_staged:{sid}"
+                                                                ));
+                                                                denial_reason = Some(format!(
+                                                                    "approval timed out; action staged in Morning Outbox (stage_id={sid})"
+                                                                ));
                                                             }
-                                                            Ok(false) => {}
-                                                            Err(err) => {
-                                                                tracing::warn!(
-                                                                    session_id = %call.session_id,
-                                                                    call_id = %res.call_id,
-                                                                    error = %err,
-                                                                    "rejected approval grant during lease registration (fail-closed)"
+                                                            Err(
+                                                                StageNoApproverFailure::QueueFull {
+                                                                    reason_code,
+                                                                    message,
+                                                                },
+                                                            ) => {
+                                                                final_verdict = Verdict::Deny;
+                                                                step6_error_code = Some(
+                                                                    ERROR_CODE_STAGED_QUEUE_FULL
+                                                                        .to_owned(),
                                                                 );
+                                                                reasons.push(reason_code);
+                                                                denial_reason = Some(message);
+                                                            }
+                                                            Err(
+                                                                StageNoApproverFailure::PersistOrRedaction {
+                                                                    reason_code,
+                                                                    message,
+                                                                },
+                                                            ) => {
+                                                                final_verdict = Verdict::Deny;
+                                                                reasons.push(reason_code);
+                                                                denial_reason = Some(message);
                                                             }
                                                         }
-                                                    }
-                                                    let reset = OwnerApprovalReset {
-                                                        approved_by: owner.clone(),
-                                                        call_id: res.call_id,
-                                                        families: None,
-                                                    };
-                                                    if let Err(err) =
-                                                        self.decider.reset_on_owner_approval(
-                                                            &call.session_id,
-                                                            &reset,
-                                                        )
-                                                    {
-                                                        tracing::warn!(
-                                                            session_id = %call.session_id,
-                                                            call_id = %res.call_id,
-                                                            error = %err,
-                                                            "failed to reset decider CUSUM on verified owner approval"
-                                                        );
-                                                    }
-                                                }
-                                                coalesced_exec_guard = Some(guard);
-                                                // Preserve strict AuditRow monotonicity:
-                                                // final_verdict >= max(ring0, pdp, second_judge) == Ask,
-                                                // with `approved_by = Some(decided_by)` recording owner approval.
-                                                final_verdict = composed;
-                                                reasons.push("owner_approved".to_owned());
-                                            } else if matches!(
-                                                res.reason,
-                                                ResolutionReason::TimedOut
-                                                    | ResolutionReason::Expired
-                                            ) && self
-                                                .pdp
-                                                .bundle()
-                                                .config
-                                                .gateway
-                                                .on_ask_timeout
-                                                == AskTimeoutBehavior::Stage
-                                            {
-                                                match self
-                                                    .stage_timed_out_ask(
-                                                        call_id,
-                                                        &call,
-                                                        event_body_sha256,
-                                                        &pdp_decision.provenance,
-                                                        &pdp_decision.taint_state,
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(sid) => {
-                                                        final_verdict = composed;
-                                                        staged_id = Some(sid);
-                                                        step6_error_code = Some(
-                                                            ERROR_CODE_ACTION_STAGED.to_owned(),
-                                                        );
-                                                        reasons.push(format!(
-                                                            "ask_timeout_staged:{sid}"
-                                                        ));
-                                                        denial_reason = Some(format!(
-                                                            "approval timed out; action staged in Morning Outbox (stage_id={sid})"
-                                                        ));
-                                                    }
-                                                    Err(err) => {
+                                                    } else {
                                                         final_verdict = Verdict::Deny;
-                                                        let msg = format!(
-                                                            "failed to stage timed-out ASK (fail-closed): {err}"
-                                                        );
-                                                        reasons
-                                                            .push("stage_persist_error".to_owned());
-                                                        denial_reason = Some(msg);
+                                                        let reason_str =
+                                                            format_resolution_reason(&res.reason);
+                                                        reasons.push(reason_str.clone());
+                                                        denial_reason = Some(reason_str);
                                                     }
                                                 }
-                                            } else {
-                                                final_verdict = Verdict::Deny;
-                                                let reason_str =
-                                                    format_resolution_reason(&res.reason);
-                                                reasons.push(reason_str.clone());
-                                                denial_reason = Some(reason_str);
                                             }
                                         }
                                     }
@@ -3267,6 +3656,7 @@ impl Gateway {
                                                 .approvals
                                                 .deny_all_pending_for_freeze(&freeze_match.scope);
                                             final_verdict = Verdict::Deny;
+                                            step6_error_code = Some("ICY_FROZEN".to_owned());
                                             reasons.push("freeze_latch_active".to_owned());
                                             denial_reason = Some(freeze_match.reason());
                                         } else {
@@ -3282,55 +3672,89 @@ impl Gateway {
                                                 .await;
                                             let res = enforce_monotone_floor(composed, raw_res);
 
-                                            // Final freeze check right before forwarding to upstream.
+                                            // Final freeze & session-pause checks right before forwarding to upstream.
                                             if let Some(freeze_match) =
                                                 self.freeze_check(&call.agent_id, &call.session_id)
                                             {
                                                 final_verdict = Verdict::Deny;
+                                                step6_error_code = Some("ICY_FROZEN".to_owned());
                                                 reasons.push("freeze_latch_active".to_owned());
                                                 denial_reason = Some(freeze_match.reason());
+                                            } else if !matches!(
+                                                self.approvals.is_session_paused(&call.session_id),
+                                                Ok(false)
+                                            ) {
+                                                final_verdict = Verdict::Deny;
+                                                reasons
+                                                    .push("session_paused_fail_closed".to_owned());
+                                                denial_reason = Some(
+                                                    "session is auto-paused due to prior fatigue cap or decider storm"
+                                                        .to_owned(),
+                                                );
                                             } else if res.is_allowed() {
-                                                allowed = true;
-                                                approved_by = res.approved_by;
-                                                if res.reason == ResolutionReason::OwnerApproved
-                                                    && let Some(ref owner) = approved_by
+                                                if !self.asks_directly()
+                                                    && self.cloud_verifying_key.is_none()
                                                 {
-                                                    if let Some(grant) = res.grant.clone() {
-                                                        let _ =
-                                                            self.leases.register_lease_for_call(
-                                                                &call,
-                                                                runs_commands(
-                                                                    &call.namespaced_tool,
-                                                                    &call.canonical_args,
-                                                                ),
-                                                                owner.clone(),
-                                                                pdp_decision.taint_state.clone(),
-                                                                grant,
-                                                                Utc::now(),
-                                                            );
-                                                    }
-                                                    let reset = OwnerApprovalReset {
-                                                        approved_by: owner.clone(),
-                                                        call_id: res.call_id,
-                                                        families: None,
-                                                    };
-                                                    if let Err(err) =
-                                                        self.decider.reset_on_owner_approval(
-                                                            &call.session_id,
-                                                            &reset,
-                                                        )
+                                                    let _ = self
+                                                        .approvals
+                                                        .record_terminal_deny(call_id, Utc::now());
+                                                    final_verdict = Verdict::Deny;
+                                                    step6_error_code = Some(
+                                                        ERROR_CODE_NO_APPROVER_LINKED.to_owned(),
+                                                    );
+                                                    reasons.push(
+                                                        "missing_cloud_verifying_key".to_owned(),
+                                                    );
+                                                    denial_reason = Some(
+                                                        ApproverUnavailable::NoApproverLinked
+                                                            .deny_message(),
+                                                    );
+                                                } else {
+                                                    allowed = true;
+                                                    approved_by = res.approved_by;
+                                                    if res.reason == ResolutionReason::OwnerApproved
+                                                        && let Some(ref owner) = approved_by
                                                     {
-                                                        tracing::warn!(
-                                                            session_id = %call.session_id,
-                                                            call_id = %res.call_id,
-                                                            error = %err,
-                                                            "failed to reset decider CUSUM on verified owner approval"
-                                                        );
+                                                        if let Some(grant) = res.grant.clone() {
+                                                            let _ = self
+                                                                .leases
+                                                                .register_lease_for_call(
+                                                                    &call,
+                                                                    runs_commands(
+                                                                        &call.namespaced_tool,
+                                                                        &call.canonical_args,
+                                                                    ),
+                                                                    owner.clone(),
+                                                                    pdp_decision
+                                                                        .taint_state
+                                                                        .clone(),
+                                                                    grant,
+                                                                    Utc::now(),
+                                                                );
+                                                        }
+                                                        let reset = OwnerApprovalReset {
+                                                            approved_by: owner.clone(),
+                                                            call_id: res.call_id,
+                                                            families: None,
+                                                        };
+                                                        if let Err(err) =
+                                                            self.decider.reset_on_owner_approval(
+                                                                &call.session_id,
+                                                                &reset,
+                                                            )
+                                                        {
+                                                            tracing::warn!(
+                                                                session_id = %call.session_id,
+                                                                call_id = %res.call_id,
+                                                                error = %err,
+                                                                "failed to reset decider CUSUM on verified owner approval"
+                                                            );
+                                                        }
                                                     }
+                                                    coalesced_exec_guard = Some(guard);
+                                                    final_verdict = composed;
+                                                    reasons.push("owner_approved".to_owned());
                                                 }
-                                                coalesced_exec_guard = Some(guard);
-                                                final_verdict = composed;
-                                                reasons.push("owner_approved".to_owned());
                                             } else if matches!(
                                                 res.reason,
                                                 ResolutionReason::TimedOut
@@ -3366,14 +3790,26 @@ impl Gateway {
                                                             "approval timed out; action staged in Morning Outbox (stage_id={sid})"
                                                         ));
                                                     }
-                                                    Err(err) => {
+                                                    Err(StageNoApproverFailure::QueueFull {
+                                                        reason_code,
+                                                        message,
+                                                    }) => {
                                                         final_verdict = Verdict::Deny;
-                                                        let msg = format!(
-                                                            "failed to stage timed-out ASK (fail-closed): {err}"
+                                                        step6_error_code = Some(
+                                                            ERROR_CODE_STAGED_QUEUE_FULL.to_owned(),
                                                         );
-                                                        reasons
-                                                            .push("stage_persist_error".to_owned());
-                                                        denial_reason = Some(msg);
+                                                        reasons.push(reason_code);
+                                                        denial_reason = Some(message);
+                                                    }
+                                                    Err(
+                                                        StageNoApproverFailure::PersistOrRedaction {
+                                                            reason_code,
+                                                            message,
+                                                        },
+                                                    ) => {
+                                                        final_verdict = Verdict::Deny;
+                                                        reasons.push(reason_code);
+                                                        denial_reason = Some(message);
                                                     }
                                                 }
                                             } else {
@@ -3414,6 +3850,7 @@ impl Gateway {
         let mut error_code: Option<String> = step6_error_code;
         let mut sealed_handles_count: u32 = 0;
         let mut pass_refusal: Option<PassRefusal> = None;
+        let mut executed_upstream = false;
 
         // Last freeze check before anything leaves, for every path that allows a call. Without it
         // a plain Allow that was waiting on the PDP or the decider would outrun a new FREEZE.
@@ -3426,9 +3863,6 @@ impl Gateway {
         }
 
         if allowed {
-            if let Some(payment) = unsent_payment {
-                payment.sent();
-            }
             // Strictly post-policy / pre-upstream: clone args ONLY for upstream forwarding
             // (NEVER mutate `call.canonical_args` persisted to SQLite/AuditRow or ApprovalEvent).
             let mut upstream_args = call.canonical_args.clone();
@@ -3439,12 +3873,19 @@ impl Gateway {
                 &mut upstream_args,
             ) {
                 Ok(_rehydrated_count) => {
+                    executed_upstream = true;
                     let exec_outcome = if let Some(guard) = coalesced_exec_guard {
                         let canonical_id = guard.canonical_call_id();
                         match guard.claim_or_subscribe() {
                             ExecClaim::AlreadyCompleted(outcome) => outcome,
                             ExecClaim::WaitForResult(rx) => await_exec_outcome(rx).await,
                             ExecClaim::Claimed { tx, rx } => {
+                                // Mark payment sent right after `rehydrate_args` succeeded and
+                                // immediately before sending upstream so cancelling the outer
+                                // future mid-call keeps the in-memory `SpendWindowTracker` count.
+                                if let Some(payment) = unsent_payment {
+                                    payment.sent();
+                                }
                                 // Spawn the single upstream execution detached from this caller's HTTP
                                 // drop/cancellation so surviving coalesced waiters still receive the
                                 // exact single-execution outcome even if this client disconnects mid-call.
@@ -3504,6 +3945,13 @@ impl Gateway {
                         let guard = self.pass_guard();
                         let sent = tokio::spawn(async move {
                             held::use_pass(&store, &guard, stage_id, &exec_call).await?;
+                            // Mark payment sent only after both `rehydrate_args` and `use_pass`
+                            // succeeded, and immediately before sending upstream, so losing
+                            // racers release their reservation while an in-flight call retains it
+                            // even if the client disconnects.
+                            if let Some(payment) = unsent_payment {
+                                payment.sent();
+                            }
                             let outcome = execute_upstream_and_record(
                                 &policy_sha256,
                                 &upstreams,
@@ -3540,6 +3988,12 @@ impl Gateway {
                             )),
                         }
                     } else {
+                        // Mark payment sent right after `rehydrate_args` succeeded and immediately
+                        // before sending upstream so dropping this future while the tool runs
+                        // keeps the payment counted in the in-memory `SpendWindowTracker`.
+                        if let Some(payment) = unsent_payment {
+                            payment.sent();
+                        }
                         execute_upstream_and_record(
                             &self.policy_sha256(),
                             &self.upstreams,
@@ -3571,6 +4025,10 @@ impl Gateway {
                             sealed_handles_count = sealed_count;
                         }
                         CoalescedExecOutcome::Err(_) if pass_refusal.is_some() => {
+                            // `held::use_pass` rejected before upstream was invoked (e.g., racing
+                            // double-send or expired/cancelled pass); refund this refused attempt's
+                            // action-budget slot rather than committing it.
+                            executed_upstream = false;
                             allowed = false;
                             final_verdict = Verdict::Deny;
                             approved_by = None;
@@ -3593,6 +4051,7 @@ impl Gateway {
                     let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                     allowed = false;
                     final_verdict = Verdict::Deny;
+                    approved_by = None;
                     error_code = Some(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
                     reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
                     denial_reason = Some(format!(
@@ -3600,6 +4059,17 @@ impl Gateway {
                     ));
                 }
             }
+        }
+
+        // Calls that executed upstream OR persisted a durable Morning Outbox staged action commit
+        // their loop_brake slot (preventing tainted Rule-of-Two staging floods). Refused or
+        // unexecuted calls (policy/intent/decider deny, owner-denied/timed-out/offline ask,
+        // freeze, sealed-handle deny) refund their action-budget slot atomically without weakening
+        // the refusal-hammering counter.
+        if executed_upstream || staged_id.is_some() {
+            let _ = lb_guard.commit();
+        } else {
+            let _ = lb_guard.refund();
         }
 
         let mut outcome = self
@@ -3629,6 +4099,288 @@ impl Gateway {
         outcome
     }
 
+    fn approver_unavailable(&self) -> Option<ApproverUnavailable> {
+        if self.asks_directly() {
+            return None;
+        }
+        if self.cloud_verifying_key.is_none() {
+            Some(ApproverUnavailable::NoApproverLinked)
+        } else if !self.relay.is_connected() {
+            Some(ApproverUnavailable::RelayDisconnected)
+        } else {
+            None
+        }
+    }
+
+    fn should_wait_for_relay(
+        &self,
+        unavailable: ApproverUnavailable,
+        on_no_approver: NoApproverBehavior,
+    ) -> bool {
+        !self.asks_directly()
+            && unavailable == ApproverUnavailable::RelayDisconnected
+            && on_no_approver == NoApproverBehavior::Wait
+            && self.cloud_verifying_key.is_some()
+            && self.relay.is_enabled()
+    }
+
+    async fn dispatch_pending_approval(
+        &self,
+        call_id: Uuid,
+        call: &CanonicalCall,
+        event: ApprovalEvent,
+        on_no_approver: NoApproverBehavior,
+        undispatched_guard: &mut UndispatchedApprovalGuard,
+        reasons: &mut Vec<String>,
+    ) -> Result<ApprovalResolution, PendingDispatchFailure> {
+        let max_wait = Duration::from_secs(self.approval_timeout_secs);
+        if self.asks_directly() {
+            if let Err(send_err) = self.dispatch_approval(&call.agent_id, event).await {
+                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                undispatched_guard.disarm();
+                return Err(PendingDispatchFailure::RelaySendFailed {
+                    detail: send_err.to_string(),
+                });
+            }
+            undispatched_guard.disarm();
+            return Ok(self.approvals.await_decision(call_id, max_wait).await);
+        }
+
+        if !self.relay.is_connected() {
+            if !self.should_wait_for_relay(ApproverUnavailable::RelayDisconnected, on_no_approver) {
+                let _ = self.approvals.deny_all_pending_on_disconnect();
+                undispatched_guard.disarm();
+                return Err(PendingDispatchFailure::RelayDisconnected {
+                    error_code: ERROR_CODE_APPROVAL_RELAY_DISCONNECTED.to_owned(),
+                    message: ApproverUnavailable::RelayDisconnected.deny_message(),
+                });
+            }
+
+            if let Some(res) = self.approvals.get_resolution(call_id) {
+                undispatched_guard.disarm();
+                return Ok(res);
+            }
+
+            // Subscribe BEFORE checking `is_session_paused` so no concurrent fatigue-cap pause
+            // notification can be missed between check and `tokio::select!`.
+            let mut pause_rx = self.session_paused_tx.subscribe();
+            match self.approvals.is_session_paused(&call.session_id) {
+                Ok(true) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    undispatched_guard.disarm();
+                    return Err(PendingDispatchFailure::SessionPaused {
+                        reason: "session is auto-paused due to prior fatigue cap or decider storm"
+                            .to_owned(),
+                    });
+                }
+                Err(err) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    undispatched_guard.disarm();
+                    return Err(PendingDispatchFailure::SessionPaused {
+                        reason: format!("approval state error (fail-closed): {err}"),
+                    });
+                }
+                Ok(false) => {}
+            }
+
+            reasons.push("approval_waiting_for_relay".to_owned());
+            let _ = self.sse_tx.send(GatewaySseEvent {
+                event: "approval_waiting_for_relay".to_owned(),
+                data: json!({
+                    "call_id": call_id,
+                    "namespaced_tool": call.namespaced_tool,
+                    "expires_at": event.expires_at,
+                    "message": "Approval required; waiting for approval relay to reconnect before approval timeout.",
+                }),
+            });
+
+            let remaining = (event.expires_at - Utc::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+                .min(max_wait);
+
+            enum PreSendWait {
+                Resolved(ApprovalResolution),
+                SessionPaused,
+                Relay(RelayWaitOutcome),
+            }
+
+            let wait_out = tokio::select! {
+                biased;
+                res = self.approvals.await_decision(call_id, remaining) => {
+                    PreSendWait::Resolved(res)
+                }
+                () = wait_for_session_pause(&mut pause_rx, &self.approvals, &call.session_id) => {
+                    PreSendWait::SessionPaused
+                }
+                relay_state = self.relay.wait_connected_outcome(remaining) => {
+                    PreSendWait::Relay(relay_state)
+                }
+            };
+
+            return match wait_out {
+                PreSendWait::Resolved(res) => {
+                    undispatched_guard.disarm();
+                    Ok(res)
+                }
+                PreSendWait::SessionPaused => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    undispatched_guard.disarm();
+                    Err(PendingDispatchFailure::SessionPaused {
+                        reason: "session is auto-paused due to prior fatigue cap or decider storm"
+                            .to_owned(),
+                    })
+                }
+                PreSendWait::Relay(RelayWaitOutcome::Closed) => {
+                    let _ = self.approvals.deny_all_pending_on_disconnect();
+                    undispatched_guard.disarm();
+                    Err(PendingDispatchFailure::RelayDisconnected {
+                        error_code: ERROR_CODE_APPROVAL_RELAY_DISCONNECTED.to_owned(),
+                        message: ApproverUnavailable::RelayDisconnected.deny_message(),
+                    })
+                }
+                PreSendWait::Relay(RelayWaitOutcome::TimedOut) => {
+                    let res = self.approvals.await_decision(call_id, Duration::ZERO).await;
+                    undispatched_guard.disarm();
+                    Ok(res)
+                }
+                PreSendWait::Relay(RelayWaitOutcome::Connected) => {
+                    if let Some(freeze_match) = self.freeze_check(&call.agent_id, &call.session_id)
+                    {
+                        let _ = self
+                            .approvals
+                            .deny_all_pending_for_freeze(&freeze_match.scope);
+                        undispatched_guard.disarm();
+                        return Err(PendingDispatchFailure::Frozen {
+                            reason: freeze_match.reason(),
+                        });
+                    }
+                    match self.approvals.is_session_paused(&call.session_id) {
+                        Ok(true) => {
+                            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                            undispatched_guard.disarm();
+                            return Err(PendingDispatchFailure::SessionPaused {
+                                reason: "session is auto-paused due to prior fatigue cap or decider storm"
+                                    .to_owned(),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                            undispatched_guard.disarm();
+                            return Err(PendingDispatchFailure::SessionPaused {
+                                reason: format!("approval state error (fail-closed): {err}"),
+                            });
+                        }
+                        Ok(false) => {}
+                    }
+                    if self.approvals.get_pending(call_id).is_none() {
+                        undispatched_guard.disarm();
+                        return Ok(self.approvals.get_resolution(call_id).unwrap_or_else(|| {
+                            ApprovalResolution::denied(
+                                call_id,
+                                ResolutionReason::InternalFailClosed {
+                                    detail: "pending approval resolved before relay dispatch"
+                                        .to_owned(),
+                                },
+                                Utc::now(),
+                            )
+                        }));
+                    }
+                    let remaining_after = (event.expires_at - Utc::now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO)
+                        .min(max_wait);
+                    if remaining_after.is_zero() {
+                        let res = self.approvals.await_decision(call_id, Duration::ZERO).await;
+                        undispatched_guard.disarm();
+                        return Ok(res);
+                    }
+                    if let Err(send_err) = self.relay.send_approval_request(event).await {
+                        let _ = self.approvals.deny_all_pending_on_disconnect();
+                        undispatched_guard.disarm();
+                        return Err(PendingDispatchFailure::RelaySendFailed {
+                            detail: send_err.to_string(),
+                        });
+                    }
+                    // Dispatched to relay: disarm so surviving coalesced followers can receive
+                    // the live owner decision even if this leader disconnects afterward.
+                    undispatched_guard.disarm();
+                    Ok(self
+                        .approvals
+                        .await_decision(call_id, remaining_after)
+                        .await)
+                }
+            };
+        }
+
+        if let Err(send_err) = self.relay.send_approval_request(event).await {
+            let _ = self.approvals.deny_all_pending_on_disconnect();
+            undispatched_guard.disarm();
+            return Err(PendingDispatchFailure::RelaySendFailed {
+                detail: send_err.to_string(),
+            });
+        }
+        undispatched_guard.disarm();
+        Ok(self.approvals.await_decision(call_id, max_wait).await)
+    }
+
+    fn emit_no_approver_sse(
+        &self,
+        call_id: Uuid,
+        namespaced_tool: &str,
+        unavailable: ApproverUnavailable,
+        action: &str,
+        message: &str,
+    ) {
+        let _ = self.sse_tx.send(GatewaySseEvent {
+            event: "no_approver".to_owned(),
+            data: json!({
+                "call_id": call_id,
+                "namespaced_tool": namespaced_tool,
+                "reason": unavailable.reason_code(),
+                "error_code": unavailable.error_code(),
+                "action": action,
+                "message": message,
+            }),
+        });
+    }
+
+    async fn stage_no_approver_action(
+        &self,
+        call_id: Uuid,
+        call: &CanonicalCall,
+        pdp_decision: &PdpDecision,
+        unavailable: ApproverUnavailable,
+    ) -> Result<(Uuid, String, String), StageNoApproverFailure> {
+        let now = Utc::now();
+        let body_sha256 = self
+            .owner_event(call, pdp_decision, now)
+            .map(|ev| ev.body_sha256)
+            .map_err(|err| StageNoApproverFailure::PersistOrRedaction {
+                reason_code: "stage_redaction_error".to_owned(),
+                message: format!("failed to prepare staged canonical diff (fail-closed): {err}"),
+            })?;
+
+        let stage_reason = unavailable.stage_reason();
+        let stage_id = self
+            .stage_action_with_reason_and_message(
+                call_id,
+                call,
+                body_sha256,
+                &pdp_decision.provenance,
+                &pdp_decision.taint_state,
+                stage_reason,
+                Some(unavailable),
+                true,
+            )
+            .await?;
+
+        // Lock out direct ApprovalController acceptance for this staged call_id (monotone floor).
+        let _ = self.approvals.record_terminal_deny(call_id, now);
+        let msg = unavailable.staged_message(stage_id);
+        Ok((stage_id, format!("{stage_reason}:{stage_id}"), msg))
+    }
+
     async fn stage_timed_out_ask(
         &self,
         canonical_call_id: Uuid,
@@ -3636,14 +4388,16 @@ impl Gateway {
         body_sha256: [u8; 32],
         provenance: &[ProvenanceEntry],
         taint_state: &TaintState,
-    ) -> LocalResult<Uuid> {
-        self.stage_action_with_reason(
+    ) -> Result<Uuid, StageNoApproverFailure> {
+        self.stage_action_with_reason_and_message(
             canonical_call_id,
             call,
             body_sha256,
             provenance,
             taint_state,
             "ask_timeout_staged",
+            None,
+            true,
         )
         .await
     }
@@ -3656,7 +4410,37 @@ impl Gateway {
         provenance: &[ProvenanceEntry],
         taint_state: &TaintState,
         reason: &str,
-    ) -> LocalResult<Uuid> {
+    ) -> Result<Uuid, StageNoApproverFailure> {
+        self.stage_action_with_reason_and_message(
+            canonical_call_id,
+            call,
+            body_sha256,
+            provenance,
+            taint_state,
+            reason,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_action_with_reason_and_message(
+        &self,
+        canonical_call_id: Uuid,
+        call: &CanonicalCall,
+        body_sha256: [u8; 32],
+        provenance: &[ProvenanceEntry],
+        taint_state: &TaintState,
+        reason: &str,
+        unavailable_msg: Option<ApproverUnavailable>,
+        enforce_session_cap: bool,
+    ) -> Result<Uuid, StageNoApproverFailure> {
+        // Serialize cache deduplication, durable SQLite pending-cap checks, and atomic SQLite
+        // persistence across all staging paths so concurrent Pending + Coalesced timeouts can
+        // never race to mint duplicate `stage_id` / `held_actions` rows or bypass queue caps.
+        let _stage_guard = self.stage_lock.lock().await;
+
         // Deduplicate concurrent coalesced retries that stage the same canonical_call_id.
         {
             let guard = self
@@ -3666,6 +4450,49 @@ impl Gateway {
             if let Some(&existing_stage_id) = guard.get(&canonical_call_id) {
                 return Ok(existing_stage_id);
             }
+        }
+
+        if enforce_session_cap {
+            let session_cap = u64::from(self.pdp.bundle().config.gateway.fatigue_cap_15m);
+            let session_pending = self
+                .store
+                .count_pending_staged_actions_for_session(&call.session_id)
+                .await
+                .map_err(|err| StageNoApproverFailure::PersistOrRedaction {
+                    reason_code: "stage_persist_error".to_owned(),
+                    message: format!("failed to check staged queue capacity (fail-closed): {err}"),
+                })?;
+            if session_pending >= session_cap {
+                return Err(StageNoApproverFailure::QueueFull {
+                    reason_code: "staged_queue_cap_exceeded".to_owned(),
+                    message: format!(
+                        "Approval required, but this session already has {session_pending} open staged action(s) \
+                         (limit {session_cap}); call denied fail-closed. Review pending approvals, clear waiting \
+                         actions with `icy staged clear --all`, or wait for older actions to expire."
+                    ),
+                });
+            }
+        }
+
+        let total_pending = self
+            .store
+            .count_pending_staged_actions()
+            .await
+            .map_err(|err| StageNoApproverFailure::PersistOrRedaction {
+                reason_code: "stage_persist_error".to_owned(),
+                message: format!(
+                    "failed to check global staged queue capacity (fail-closed): {err}"
+                ),
+            })?;
+        if total_pending >= MAX_PENDING_STAGED_ACTIONS_GLOBAL {
+            return Err(StageNoApproverFailure::QueueFull {
+                reason_code: "staged_queue_global_cap_exceeded".to_owned(),
+                message: format!(
+                    "Approval required, but the local staged outbox reached its cap ({MAX_PENDING_STAGED_ACTIONS_GLOBAL} \
+                     open actions); call denied fail-closed. Review pending approvals, clear waiting actions with \
+                     `icy staged clear --all`, or wait for older actions to expire."
+                ),
+            });
         }
 
         let stage_id = Uuid::now_v7();
@@ -3681,33 +4508,48 @@ impl Gateway {
             state_precondition,
         };
         let held = if self.held_reports.is_some() {
-            Some(held::build_request(
-                stage_id,
-                call,
-                provenance.to_vec(),
-                taint_state.clone(),
-                &self.pdp.bundle().config.sealed_handles.redact_fields,
-                &self.args_hash_key.redaction_key(),
-                staged_at,
-            )?)
+            Some(
+                held::build_request(
+                    stage_id,
+                    call,
+                    provenance.to_vec(),
+                    taint_state.clone(),
+                    &self.pdp.bundle().config.sealed_handles.redact_fields,
+                    &self.args_hash_key.redaction_key(),
+                    staged_at,
+                )
+                .map_err(|err| StageNoApproverFailure::PersistOrRedaction {
+                    reason_code: "stage_persist_error".to_owned(),
+                    message: format!("failed to prepare held action request (fail-closed): {err}"),
+                })?,
+            )
         } else {
             None
         };
-        self.store.insert_staged_action(&action).await?;
-        if let (Some(held), Some(reports)) = (held, &self.held_reports) {
-            let precondition = action.state_precondition.as_ref();
-            let seal = held::seal(
-                &self.args_hash_key,
-                &held,
-                call,
-                &call.session_id,
-                precondition,
-            )?;
-            self.store
-                .insert_held_action(&held, &seal, staged_at)
-                .await?;
-            let _ = reports.send(stage_id);
-        }
+        let seal = held
+            .as_ref()
+            .map(|held| {
+                let precondition = action.state_precondition.as_ref();
+                held::seal(
+                    &self.args_hash_key,
+                    held,
+                    call,
+                    &call.session_id,
+                    precondition,
+                )
+            })
+            .transpose()
+            .map_err(|err| StageNoApproverFailure::PersistOrRedaction {
+                reason_code: "stage_persist_error".to_owned(),
+                message: format!("failed to prepare held action request (fail-closed): {err}"),
+            })?;
+        self.store
+            .insert_staged_and_held_action(&action, held.as_ref().zip(seal.as_deref()))
+            .await
+            .map_err(|err| StageNoApproverFailure::PersistOrRedaction {
+                reason_code: "stage_persist_error".to_owned(),
+                message: format!("failed to stage action durably (fail-closed): {err}"),
+            })?;
 
         {
             let mut guard = self
@@ -3720,26 +4562,39 @@ impl Gateway {
             guard.insert(canonical_call_id, stage_id);
         }
 
+        if let (Some(_), Some(reports)) = (&held, &self.held_reports) {
+            let _ = reports.send(stage_id);
+        }
+
+        let mut sse_data = json!({
+            "stage_id": stage_id,
+            "call_id": canonical_call_id,
+            "namespaced_tool": call.namespaced_tool,
+            "reason": reason,
+            "has_state_precondition": action.state_precondition.is_some(),
+        });
+        if let Some(unavailable) = unavailable_msg {
+            sse_data["message"] = json!(unavailable.staged_message(stage_id));
+        }
+
         let _ = self.sse_tx.send(GatewaySseEvent {
             event: "action_staged".to_owned(),
-            data: json!({
-                "stage_id": stage_id,
-                "call_id": canonical_call_id,
-                "namespaced_tool": call.namespaced_tool,
-                "reason": reason,
-                "has_state_precondition": action.state_precondition.is_some(),
-            }),
+            data: sse_data,
         });
 
         Ok(stage_id)
     }
 
-    /// Where one of `agent_id`'s held actions stands. `None` if this agent has no such action.
+    /// Where one of `agent_id`'s held actions stands. `None` if this agent has no such action,
+    /// `[cloud] held_actions` is disabled, or no `cloud_verifying_key` is linked.
     pub async fn held_action_status(
         &self,
         agent_id: &str,
         stage_id: Uuid,
     ) -> LocalResult<Option<(HeldActionRecord, HeldActionStatus)>> {
+        if !self.held_actions_active() {
+            return Ok(None);
+        }
         Ok(held::status(&self.store, stage_id, Utc::now())
             .await?
             .filter(|(record, _)| record.request.agent_id == agent_id))
@@ -3763,9 +4618,39 @@ impl Gateway {
         }
     }
 
+    /// Explicitly clears one (`Some(stage_id)`) or all (`None`) waiting Morning Outbox staged
+    /// actions on owner admin request, preventing late approval, release, or use.
+    pub async fn clear_staged_actions(&self, stage_id: Option<Uuid>) -> LocalResult<Vec<Uuid>> {
+        let _stage_guard = self.stage_lock.lock().await;
+        let cleared = self
+            .store
+            .clear_pending_staged_actions(stage_id, Utc::now())
+            .await?;
+        if !cleared.is_empty() {
+            let mut cache = self
+                .staged_timeout_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.retain(|_, sid| !cleared.contains(sid));
+        }
+        for id in &cleared {
+            self.report_held(*id);
+            let _ = self.sse_tx.send(GatewaySseEvent {
+                event: "action_cleared".to_owned(),
+                data: json!({
+                    "stage_id": id,
+                    "status": "expired",
+                }),
+            });
+        }
+        Ok(cleared)
+    }
+
     /// Re-verifies a pending Morning Outbox [`StagedAction`]'s [`icy_types::StatePrecondition`]
     /// immediately before `ReleaseStaged` ("Ship" / "Ship All").
     ///
+    /// Expired actions (staged more than 24 hours ago without an active held action, or whose
+    /// held action / pass has expired) are refused fail-closed without modifying old rows.
     /// If the target file SHA-256, Git `HEAD` OID, or thread count has drifted (or cannot be
     /// verified), fails closed by persisting [`StagedActionStatus::RejectedByStaleState`],
     /// emitting an `"action_rejected_stale_state"` SSE notification, and returning an error.
@@ -3779,6 +4664,38 @@ impl Gateway {
             .get_staged_action(stage_id)
             .await?
             .ok_or_else(|| LocalError::Denied(format!("staged action {stage_id} not found")))?;
+
+        if action.status != StagedActionStatus::Pending {
+            return Err(LocalError::Denied(format!(
+                "staged action {stage_id} is no longer pending"
+            )));
+        }
+
+        let now = Utc::now();
+        let expired = match self.store.held_action(stage_id).await? {
+            Some(held) => {
+                if held.approved == Some(false) || held.used_call_id.is_some() {
+                    return Err(LocalError::Denied(format!(
+                        "staged action {stage_id} is no longer pending"
+                    )));
+                }
+                if held.approved == Some(true) {
+                    held.pass_expires_at.is_none_or(|at| at <= now)
+                } else {
+                    held.request.expires_at <= now
+                }
+            }
+            None => {
+                action.staged_at
+                    + chrono::Duration::hours(icy_store_sqlite::STAGED_ACTION_TTL_HOURS)
+                    <= now
+            }
+        };
+        if expired {
+            return Err(LocalError::Denied(format!(
+                "staged action {stage_id} has expired"
+            )));
+        }
 
         // A freeze covers queued work too; the action stays pending for after the thaw.
         if let Some(freeze_match) = self.freeze_check(
@@ -3932,29 +4849,36 @@ impl Gateway {
     }
 
     /// Sends one question to the owner for a call that the agent runs itself, and waits. Returns who
-    /// approved it, or why it can't run. No answer, no channel or a freeze all mean no.
+    /// approved it, or `(error_code, why)` when it can't run. No answer, no channel or a freeze all
+    /// mean no.
     ///
     /// Only "allow once" is honored here. A longer grant is ignored, so the next call asks again.
     async fn ask_owner_about_check(
         &self,
         call: &CanonicalCall,
         decision: &PdpDecision,
-    ) -> Result<String, String> {
+        on_no_approver: NoApproverBehavior,
+        reasons: &mut Vec<String>,
+    ) -> Result<String, (String, String)> {
         if decision.is_staged_ask() {
-            return Err(
+            return Err((
+                "ICY_APPROVAL_NOT_GIVEN".to_owned(),
                 "rule_of_two_staged: icy can't hold a call that the agent runs itself".into(),
-            );
+            ));
         }
-        if !self.asks_directly()
-            && (self.cloud_verifying_key.is_none() || !self.relay.is_connected())
+        if let Some(unavailable) = self.approver_unavailable()
+            && !self.should_wait_for_relay(unavailable, on_no_approver)
         {
-            return Err(
-                "no_approval_channel: connect Telegram, Slack, Discord or app.icy.run".into(),
-            );
+            return Err((
+                unavailable.error_code().to_owned(),
+                unavailable.deny_message(),
+            ));
         }
 
         let now = Utc::now();
-        let event = self.owner_event(call, decision, now)?;
+        let event = self
+            .owner_event(call, decision, now)
+            .map_err(|err| ("ICY_APPROVAL_NOT_GIVEN".to_owned(), err))?;
 
         let registered = self
             .approvals
@@ -3965,57 +4889,120 @@ impl Gateway {
                 CoalesceKey::from_canonical_call(call),
                 now,
             )
-            .map_err(|e| format!("approval_controller_error:{e}"))?;
-        let (wait_for, wait) = match registered {
+            .map_err(|e| {
+                (
+                    "ICY_APPROVAL_NOT_GIVEN".to_owned(),
+                    format!("approval_controller_error:{e}"),
+                )
+            })?;
+        let raw_res = match registered {
             RegisterOutcome::PauseSession {
                 summary,
                 newly_paused,
                 session_paused_frame,
                 ..
             } => {
+                let _ = self.session_paused_tx.send(call.session_id.clone());
                 if newly_paused
                     && let DeviceToCloud::SessionPaused { session_id, reason } =
                         session_paused_frame
                 {
                     self.relay.send_session_paused(session_id, reason);
                 }
-                return Err(format!("fatigue_cap_session_paused:{summary}"));
+                return Err((
+                    "ICY_APPROVAL_NOT_GIVEN".to_owned(),
+                    format!("fatigue_cap_session_paused:{summary}"),
+                ));
             }
             // The same call is already waiting for an answer, but one tap must allow one run.
             RegisterOutcome::Coalesced { .. } => {
-                return Err(
+                return Err((
+                    "ICY_APPROVAL_NOT_GIVEN".to_owned(),
                     "duplicate_request: the same call is already waiting for an answer".into(),
-                );
+                ));
             }
             RegisterOutcome::Pending { event, .. } => {
+                let mut undispatched_guard =
+                    UndispatchedApprovalGuard::new(Arc::clone(&self.approvals), call.call_id);
                 if let Some(freeze) = self.freeze_check(&call.agent_id, &call.session_id) {
                     let _ = self.approvals.deny_all_pending_for_freeze(&freeze.scope);
-                    return Err(format!("freeze_latch_active:{}", freeze.reason()));
+                    undispatched_guard.disarm();
+                    return Err((
+                        "ICY_FROZEN".to_owned(),
+                        format!("freeze_latch_active:{}", freeze.reason()),
+                    ));
                 }
-                if let Err(err) = self.dispatch_approval(&call.agent_id, event).await {
-                    let _ = self
-                        .approvals
-                        .record_terminal_deny(call.call_id, Utc::now());
-                    return Err(format!("approval_send_failed:{err}"));
+                match self
+                    .dispatch_pending_approval(
+                        call.call_id,
+                        call,
+                        event,
+                        on_no_approver,
+                        &mut undispatched_guard,
+                        reasons,
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(PendingDispatchFailure::Frozen { reason }) => {
+                        return Err((
+                            "ICY_FROZEN".to_owned(),
+                            format!("freeze_latch_active:{reason}"),
+                        ));
+                    }
+                    Err(PendingDispatchFailure::SessionPaused { reason }) => {
+                        return Err(("ICY_APPROVAL_NOT_GIVEN".to_owned(), reason));
+                    }
+                    Err(PendingDispatchFailure::RelayDisconnected {
+                        error_code,
+                        message,
+                    }) => {
+                        return Err((error_code, message));
+                    }
+                    Err(PendingDispatchFailure::RelaySendFailed { detail }) => {
+                        return Err((
+                            "ICY_APPROVAL_NOT_GIVEN".to_owned(),
+                            format!("approval_send_failed:{detail}"),
+                        ));
+                    }
                 }
-                (
-                    call.call_id,
-                    Duration::from_secs(self.approval_timeout_secs),
-                )
             }
         };
 
-        let answer = enforce_monotone_floor(
-            Verdict::Ask,
-            self.approvals.await_decision(wait_for, wait).await,
-        );
-        // A freeze that arrived while waiting beats a yes.
+        let answer = enforce_monotone_floor(Verdict::Ask, raw_res);
+        // A freeze or session pause that arrived while waiting beats a yes.
         if let Some(freeze) = self.freeze_check(&call.agent_id, &call.session_id) {
-            return Err(format!("freeze_latch_active:{}", freeze.reason()));
+            return Err((
+                "ICY_FROZEN".to_owned(),
+                format!("freeze_latch_active:{}", freeze.reason()),
+            ));
+        }
+        if !matches!(
+            self.approvals.is_session_paused(&call.session_id),
+            Ok(false)
+        ) {
+            return Err((
+                "ICY_APPROVAL_NOT_GIVEN".to_owned(),
+                "session_paused_fail_closed".to_owned(),
+            ));
         }
         match answer.approved_by {
-            Some(ref owner) if answer.is_allowed() => Ok(owner.clone()),
-            _ => Err(format_resolution_reason(&answer.reason)),
+            Some(ref owner) if answer.is_allowed() => {
+                if !self.asks_directly() && self.cloud_verifying_key.is_none() {
+                    let _ = self
+                        .approvals
+                        .record_terminal_deny(call.call_id, Utc::now());
+                    return Err((
+                        ERROR_CODE_NO_APPROVER_LINKED.to_owned(),
+                        ApproverUnavailable::NoApproverLinked.deny_message(),
+                    ));
+                }
+                Ok(owner.clone())
+            }
+            _ => Err((
+                "ICY_APPROVAL_NOT_GIVEN".to_owned(),
+                format_resolution_reason(&answer.reason),
+            )),
         }
     }
 
@@ -4078,6 +5065,8 @@ impl Gateway {
                 error_code: Some("ICY_FROZEN".to_owned()),
                 canary_tripped: None,
                 approved_by: None,
+                stage_id: None,
+                reason: None,
             };
         }
 
@@ -4107,6 +5096,8 @@ impl Gateway {
                 error_code: Some(ERROR_CODE_CANARY_TRIPPED.to_owned()),
                 canary_tripped: Some(canary_ev),
                 approved_by: None,
+                stage_id: None,
+                reason: None,
             };
         }
 
@@ -4155,6 +5146,8 @@ impl Gateway {
                 error_code: Some(err_code),
                 canary_tripped: None,
                 approved_by: None,
+                stage_id: None,
+                reason: None,
             };
         };
 
@@ -4204,6 +5197,8 @@ impl Gateway {
                 error_code: Some(err_code),
                 canary_tripped: None,
                 approved_by: None,
+                stage_id: None,
+                reason: None,
             };
         };
 
@@ -4237,6 +5232,8 @@ impl Gateway {
                 error_code: Some(ERROR_CODE_UPSTREAM_NOT_ALLOWED.to_owned()),
                 canary_tripped: None,
                 approved_by: None,
+                stage_id: None,
+                reason: None,
             };
         }
 
@@ -4374,6 +5371,8 @@ impl Gateway {
                 error_code: Some(err_code),
                 canary_tripped: None,
                 approved_by: None,
+                stage_id: None,
+                reason: None,
             };
         }
 
@@ -4393,8 +5392,8 @@ impl Gateway {
             pdp_req = pdp_req.with_memory_keys_read(extracted.memory_keys_read.clone());
         }
 
-        let mut pdp_decision = match self.evaluate_with_ancestors(&pdp_req).await {
-            Ok(dec) => dec,
+        let (mut pdp_decision, lb_guard) = match self.evaluate_with_ancestors(&pdp_req).await {
+            Ok(res) => res,
             Err(err) => {
                 let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
                 let taint_state = self
@@ -4433,6 +5432,8 @@ impl Gateway {
                     error_code: Some("ICY_PDP_ERROR".to_owned()),
                     canary_tripped: None,
                     approved_by: None,
+                    stage_id: None,
+                    reason: None,
                 };
             }
         };
@@ -4536,6 +5537,7 @@ impl Gateway {
         let mut jev_probs: Option<BTreeMap<String, f64>> = None;
         let mut second_judge_verdict: Option<Verdict> = None;
         let decider_shadow_mode = self.decider.is_shadow_mode();
+        let mut decider_escalated_ask = false;
 
         if composed != Verdict::Deny || decider_shadow_mode {
             match self
@@ -4557,6 +5559,12 @@ impl Gateway {
                         let effective_decider = dec_out
                             .verdict
                             .compose(dec_out.second_judge_verdict.unwrap_or(Verdict::Allow));
+                        if effective_decider == Verdict::Deny {
+                            reasons.push("decider_denied".to_owned());
+                        }
+                        if effective_decider >= Verdict::Ask {
+                            decider_escalated_ask = true;
+                        }
                         composed = Verdict::compose_pipeline(
                             ring0_verdict,
                             pdp_verdict,
@@ -4569,6 +5577,7 @@ impl Gateway {
                                 &storm_reason,
                                 Utc::now(),
                             );
+                            let _ = self.session_paused_tx.send(call.session_id.clone());
                             self.relay
                                 .send_session_paused(call.session_id.clone(), storm_reason.clone());
                             reasons.push(format!("decider_storm_paused:{storm_reason}"));
@@ -4581,6 +5590,7 @@ impl Gateway {
                         reasons.push(format!("decider_shadow_error:{err}"));
                     } else {
                         reasons.push(format!("decider_error_fail_closed:{err}"));
+                        decider_escalated_ask = true;
                         composed = composed.compose(Verdict::Ask);
                     }
                 }
@@ -4612,47 +5622,216 @@ impl Gateway {
 
         // A FREEZE that landed during the steps above. An allowed hook call doesn't come back.
         let frozen = self.freeze_check(&call.agent_id, &call.session_id);
+        let on_no_approver = self.pdp.bundle().config.gateway.on_no_approver;
+        let held_by_watch_only = self.is_held_by_watch_only(&call.agent_id, &call.namespaced_tool);
 
-        let (mut final_verdict, mut error_code, mut denial_reason) = match (frozen, sink_check) {
-            (Some(freeze_match), _) => {
-                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
-                reasons.push("freeze_latch_active".to_owned());
-                (
-                    Verdict::Deny,
-                    Some("ICY_FROZEN".to_owned()),
-                    Some(freeze_match.reason()),
-                )
-            }
-            (None, Err(vault_err)) => {
-                let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
-                reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
-                (
-                    Verdict::Deny,
-                    Some(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned()),
-                    Some(format!(
-                        "{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {vault_err}"
-                    )),
-                )
-            }
-            (None, Ok(_)) => match composed {
-                Verdict::Allow => (Verdict::Allow, None, None),
-                Verdict::Ask => (Verdict::Ask, Some("ICY_APPROVAL_REQUIRED".to_owned()), None),
-                Verdict::Deny => {
+        let (mut final_verdict, mut error_code, mut denial_reason, staged_id, mut public_reason) =
+            match (frozen, sink_check) {
+                (Some(freeze_match), _) => {
                     let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    reasons.push("freeze_latch_active".to_owned());
                     (
                         Verdict::Deny,
-                        Some("ICY_POLICY_DENIED".to_owned()),
-                        reasons.last().cloned(),
+                        Some("ICY_FROZEN".to_owned()),
+                        Some(freeze_match.reason()),
+                        None,
+                        None,
                     )
                 }
-            },
-        };
+                (None, Err(vault_err)) => {
+                    let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                    reasons.push(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned());
+                    (
+                        Verdict::Deny,
+                        Some(ERROR_CODE_SEALED_HANDLE_SINK_DENIED.to_owned()),
+                        Some(format!(
+                            "{ERROR_CODE_SEALED_HANDLE_SINK_DENIED}: {vault_err}"
+                        )),
+                        None,
+                        None,
+                    )
+                }
+                (None, Ok(_)) => match composed {
+                    Verdict::Allow => (Verdict::Allow, None, None, None, None),
+                    Verdict::Ask => {
+                        if held_by_watch_only
+                            || (pdp_decision.is_staged_ask() && !decider_escalated_ask)
+                        {
+                            (
+                                Verdict::Ask,
+                                Some("ICY_APPROVAL_REQUIRED".to_owned()),
+                                None,
+                                None,
+                                None,
+                            )
+                        } else if let Some(unavailable) = self.approver_unavailable() {
+                            match on_no_approver {
+                                NoApproverBehavior::Deny => {
+                                    let _ =
+                                        self.approvals.record_terminal_deny(call_id, Utc::now());
+                                    let msg = unavailable.deny_message();
+                                    reasons.push(unavailable.reason_code().to_owned());
+                                    self.emit_no_approver_sse(
+                                        call_id,
+                                        &call.namespaced_tool,
+                                        unavailable,
+                                        "denied",
+                                        &msg,
+                                    );
+                                    (
+                                        Verdict::Deny,
+                                        Some(unavailable.error_code().to_owned()),
+                                        Some(msg.clone()),
+                                        None,
+                                        Some(msg),
+                                    )
+                                }
+                                NoApproverBehavior::Stage => {
+                                    if call.namespaced_tool
+                                        == crate::mcp::MCP_RESOURCES_READ_NAMESPACED
+                                    {
+                                        // Synthetic `resources/read` fallback checks are not executable
+                                        // upstream tool calls and must never populate `staged_actions`.
+                                        let _ = self
+                                            .approvals
+                                            .record_terminal_deny(call_id, Utc::now());
+                                        let msg = unavailable.deny_message();
+                                        reasons.push(unavailable.reason_code().to_owned());
+                                        reasons.push("unstageable_synthetic_check".to_owned());
+                                        (
+                                            Verdict::Deny,
+                                            Some(unavailable.error_code().to_owned()),
+                                            Some(msg.clone()),
+                                            None,
+                                            Some(msg),
+                                        )
+                                    } else {
+                                        match self
+                                            .stage_no_approver_action(
+                                                call_id,
+                                                &call,
+                                                &pdp_decision,
+                                                unavailable,
+                                            )
+                                            .await
+                                        {
+                                            Ok((sid, stage_reason_entry, stage_msg)) => {
+                                                reasons.push(stage_reason_entry);
+                                                (
+                                                    Verdict::Ask,
+                                                    Some(ERROR_CODE_ACTION_STAGED.to_owned()),
+                                                    Some(stage_msg.clone()),
+                                                    Some(sid),
+                                                    Some(stage_msg),
+                                                )
+                                            }
+                                            Err(StageNoApproverFailure::QueueFull {
+                                                reason_code,
+                                                message,
+                                            }) => {
+                                                let _ = self
+                                                    .approvals
+                                                    .record_terminal_deny(call_id, Utc::now());
+                                                reasons.push(reason_code);
+                                                (
+                                                    Verdict::Deny,
+                                                    Some(ERROR_CODE_STAGED_QUEUE_FULL.to_owned()),
+                                                    Some(message.clone()),
+                                                    None,
+                                                    Some(message),
+                                                )
+                                            }
+                                            Err(StageNoApproverFailure::PersistOrRedaction {
+                                                reason_code,
+                                                message,
+                                            }) => {
+                                                let _ = self
+                                                    .approvals
+                                                    .record_terminal_deny(call_id, Utc::now());
+                                                reasons.push(reason_code);
+                                                (
+                                                    Verdict::Deny,
+                                                    Some("ICY_STAGE_PERSIST_ERROR".to_owned()),
+                                                    Some(message),
+                                                    None,
+                                                    None,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                NoApproverBehavior::Wait => {
+                                    if unavailable == ApproverUnavailable::NoApproverLinked
+                                        || !self.relay.is_enabled()
+                                    {
+                                        let _ = self
+                                            .approvals
+                                            .record_terminal_deny(call_id, Utc::now());
+                                        let msg = unavailable.wait_refused_message();
+                                        reasons.push(unavailable.reason_code().to_owned());
+                                        self.emit_no_approver_sse(
+                                            call_id,
+                                            &call.namespaced_tool,
+                                            unavailable,
+                                            "denied",
+                                            &msg,
+                                        );
+                                        (
+                                            Verdict::Deny,
+                                            Some(unavailable.error_code().to_owned()),
+                                            Some(msg.clone()),
+                                            None,
+                                            Some(msg),
+                                        )
+                                    } else if req.wait_for_approval {
+                                        (
+                                            Verdict::Ask,
+                                            Some(unavailable.error_code().to_owned()),
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                    } else {
+                                        let msg = unavailable.wait_check_message();
+                                        reasons.push("relay_disconnected_waiting".to_owned());
+                                        (
+                                            Verdict::Ask,
+                                            Some(unavailable.error_code().to_owned()),
+                                            Some(msg.clone()),
+                                            None,
+                                            Some(msg),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            (
+                                Verdict::Ask,
+                                Some("ICY_APPROVAL_REQUIRED".to_owned()),
+                                None,
+                                None,
+                                None,
+                            )
+                        }
+                    }
+                    Verdict::Deny => {
+                        let _ = self.approvals.record_terminal_deny(call_id, Utc::now());
+                        (
+                            Verdict::Deny,
+                            Some("ICY_POLICY_DENIED".to_owned()),
+                            reasons.last().cloned(),
+                            None,
+                            None,
+                        )
+                    }
+                },
+            };
 
         // Watch-only agents: the agent runs this tool itself, so the answer is no. Record what the
         // rules would have said, and don't ask the owner.
-        if final_verdict != Verdict::Deny
-            && self.is_held_by_watch_only(&call.agent_id, &call.namespaced_tool)
-        {
+        let mut watch_only_would_allow = false;
+        if final_verdict != Verdict::Deny && held_by_watch_only {
+            watch_only_would_allow = final_verdict == Verdict::Allow;
             reasons.push(watch_only_reason(final_verdict).to_owned());
             final_verdict = Verdict::Deny;
             error_code = Some(ERROR_CODE_WATCH_ONLY.to_owned());
@@ -4663,27 +5842,43 @@ impl Gateway {
         // STEP 7: Ask the owner. The agent runs the call itself, so hold the answer until then.
         // ---------------------------------------------------------------------
         let mut approved_by: Option<String> = None;
-        if final_verdict == Verdict::Ask && req.wait_for_approval {
-            match self.ask_owner_about_check(&call, &pdp_decision).await {
+        if final_verdict == Verdict::Ask && req.wait_for_approval && staged_id.is_none() {
+            match self
+                .ask_owner_about_check(&call, &pdp_decision, on_no_approver, &mut reasons)
+                .await
+            {
                 Ok(owner) => {
                     reasons.push("owner_approved".to_owned());
                     approved_by = Some(owner);
                     error_code = None;
+                    public_reason = None;
                 }
-                Err(reason) => {
+                Err((err_code, reason)) => {
                     final_verdict = Verdict::Deny;
-                    error_code = Some("ICY_APPROVAL_NOT_GIVEN".to_owned());
+                    error_code = Some(err_code);
                     reasons.push(reason.clone());
-                    denial_reason = Some(reason);
+                    denial_reason = Some(reason.clone());
+                    public_reason = Some(reason);
                 }
             }
         }
 
         // The agent runs an allowed call itself, so from here on the payment counts.
-        if final_verdict != Verdict::Deny
+        if (final_verdict == Verdict::Allow || approved_by.is_some())
+            && staged_id.is_none()
             && let Some(payment) = unsent_payment
         {
             payment.sent();
+        }
+
+        if final_verdict == Verdict::Allow
+            || (final_verdict == Verdict::Ask && approved_by.is_some())
+            || staged_id.is_some()
+            || watch_only_would_allow
+        {
+            let _ = lb_guard.commit();
+        } else {
+            let _ = lb_guard.refund();
         }
 
         let outcome = self
@@ -4720,6 +5915,8 @@ impl Gateway {
             error_code,
             canary_tripped: None,
             approved_by,
+            stage_id: staged_id,
+            reason: public_reason,
         }
     }
 
@@ -4820,6 +6017,13 @@ impl Gateway {
     fn send_audit_row(&self, mut row: AuditRow) {
         row.canonical_args_sha256 = self.args_hash_key.hide(&row.canonical_args_sha256);
         self.relay.enqueue_audit(row);
+    }
+
+    /// Records a refusal originating from an adjacent MCP surface (such as `resources/read`)
+    /// against this gateway's refusal-hammering brake, freezing the agent if `freeze_after_refused`
+    /// is reached.
+    pub async fn note_external_refusal(&self, session_id: &str, agent_id: &str) {
+        self.note_refusal(session_id, agent_id).await;
     }
 
     /// Counts a refused attempt and freezes the agent once it reaches `freeze_after_refused`.
@@ -4997,8 +6201,39 @@ impl Gateway {
         );
         let safe_final_verdict = final_verdict.compose(monotone_floor);
 
-        // Policy refusals only: an Ask nobody answered is not an attempt to get past a rule.
-        if ring0_verdict == Verdict::Deny || pdp_verdict == Verdict::Deny {
+        // Policy, Ring-0, decider, sealed-handle, explicit owner NO (`owner_denied`) and held-pass
+        // refusal count toward the refusal-hammering brake
+        // (`max_refused_per_agent` / `freeze_after_refused`). Unanswered questions when nobody is
+        // linked or the approval channel/relay is down do NOT count as refusals or freeze the
+        // agent (matching v0.1.0), nor do timed-out live Asks (covered by `fatigue_cap_15m`),
+        // a full staged queue (nobody said no, and the call stays blocked), watch-only recorded
+        // calls, or already-active freezes/canaries.
+        let is_refusal_for_brake = ring0_verdict == Verdict::Deny
+            || pdp_verdict == Verdict::Deny
+            || (safe_final_verdict == Verdict::Deny
+                && !matches!(
+                    error_code.as_deref(),
+                    Some(
+                        "ICY_FROZEN"
+                            | ERROR_CODE_CANARY_TRIPPED
+                            | ERROR_CODE_WATCH_ONLY
+                            | ERROR_CODE_NO_APPROVER_LINKED
+                            | ERROR_CODE_APPROVAL_RELAY_DISCONNECTED
+                    )
+                )
+                && (second_judge_verdict == Some(Verdict::Deny)
+                    || matches!(
+                        error_code.as_deref(),
+                        Some(ERROR_CODE_SEALED_HANDLE_SINK_DENIED)
+                    )
+                    || reasons.iter().any(|r| {
+                        r == "owner_denied"
+                            || r == "decider_denied"
+                            || r == "held_action_refused"
+                            || r.starts_with("held_action_refused:")
+                            || r.starts_with("decider_storm_paused:")
+                    })));
+        if is_refusal_for_brake {
             self.note_refusal(&call.session_id, &call.agent_id).await;
         }
 
@@ -5121,6 +6356,25 @@ impl Gateway {
             earlier: None,
             recorded,
             latency_ms,
+        }
+    }
+}
+
+async fn wait_for_session_pause(
+    pause_rx: &mut broadcast::Receiver<String>,
+    approvals: &ApprovalController,
+    session_id: &str,
+) {
+    loop {
+        match pause_rx.recv().await {
+            Ok(sid) if sid == session_id => return,
+            Ok(_) => continue,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if !matches!(approvals.is_session_paused(session_id), Ok(false)) {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
         }
     }
 }
@@ -6788,7 +8042,9 @@ held_actions = true
             .expect("as an older icy left it");
 
         let bundle = compile_and_verify(&cfg, None).await.expect("config");
-        let (_gw, mut runtime) = Gateway::start(bundle, store, GatewayOptions::new(device_kp))
+        let mut options = GatewayOptions::new(device_kp);
+        options.cloud_verifying_key = Some(SigningKey::from_bytes(&[0x78; 32]).verifying_key());
+        let (_gw, mut runtime) = Gateway::start(bundle, store, options)
             .await
             .expect("start gateway");
         let result = tokio::time::timeout(Duration::from_secs(5), async {

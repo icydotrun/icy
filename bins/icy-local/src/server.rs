@@ -123,6 +123,10 @@ pub struct ServerConfig {
     pub unix_socket_path: Option<PathBuf>,
     /// Optional [`NonToolMcpGate`] providing Ring-0 + PDP + resource fetching for `resources/read`.
     pub non_tool_gate: Option<Arc<NonToolMcpGate>>,
+    /// Whether [`build_router`] should also bind `non_tool_gate` to `gateway.pdp()` (set by
+    /// [`Self::with_compiled_bundle`], cleared when a caller explicitly supplies a custom gate via
+    /// [`Self::with_non_tool_gate`]).
+    share_gateway_pdp: bool,
 }
 
 impl ServerConfig {
@@ -144,6 +148,7 @@ impl ServerConfig {
             agents,
             unix_socket_path: None,
             non_tool_gate: None,
+            share_gateway_pdp: false,
         }
     }
 
@@ -209,6 +214,7 @@ impl ServerConfig {
     #[must_use]
     pub fn with_non_tool_gate(mut self, gate: Arc<NonToolMcpGate>) -> Self {
         self.non_tool_gate = Some(gate);
+        self.share_gateway_pdp = false;
         self
     }
 
@@ -224,6 +230,7 @@ impl ServerConfig {
             AgentAuthenticator::from_config(&bundle.config.agents)?.with_store(store.clone());
         let gate = NonToolMcpGate::from_bundle(bundle, store, url_guard_policy)?;
         self.non_tool_gate = Some(Arc::new(gate));
+        self.share_gateway_pdp = true;
         Ok(self)
     }
 }
@@ -276,6 +283,28 @@ pub struct AdminLabelsClearResponse {
     pub agents: Vec<String>,
 }
 
+/// Request payload for `POST /admin/staged/clear`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminStagedClearRequest {
+    /// Specific pending staged action to clear. Mutually exclusive with `all = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<uuid::Uuid>,
+    /// Clear all pending staged actions. Mutually exclusive with `stage_id`.
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Response payload returned by `POST /admin/staged/clear`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminStagedClearResponse {
+    /// Number of pending staged actions cleared.
+    pub cleared: usize,
+    /// Stage IDs that were transitioned to `expired`.
+    #[serde(default)]
+    pub stage_ids: Vec<uuid::Uuid>,
+}
+
 /// Response payload returned by `GET /admin/freeze`, `POST /admin/freeze`, and `POST /admin/unfreeze`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminFreezeResponse {
@@ -291,13 +320,22 @@ pub struct AdminFreezeResponse {
 /// Builds the Axum [`Router`] exposing `/mcp` (POST + SSE GET), `/v1/check`, `/healthz`,
 /// and `/admin/*`, with strict loopback `Origin` enforcement across every route.
 pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
+    let non_tool_gate = config.non_tool_gate.map(|gate| {
+        let mut bound = (*gate)
+            .clone()
+            .with_freeze_latch(Arc::clone(gateway.freeze_latch()), gateway.device_id());
+        if config.share_gateway_pdp {
+            bound = bound.with_pdp(Arc::clone(gateway.pdp()));
+        }
+        Arc::new(bound)
+    });
     let state = ServerState {
         gateway,
         keepalive_interval: config.keepalive_interval,
         admin_bearer_token: config.admin_bearer_token,
         freeze_needs_token: config.freeze_needs_token,
         agents: config.agents,
-        non_tool_gate: config.non_tool_gate,
+        non_tool_gate,
         session_tasks: Arc::new(Mutex::new(HashMap::new())),
         session_owners: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -320,6 +358,7 @@ pub fn build_router(gateway: Arc<Gateway>, config: ServerConfig) -> Router {
             "/admin/staged/{stage_id}/release",
             post(handle_admin_staged_release),
         )
+        .route("/admin/staged/clear", post(handle_admin_staged_clear))
         .with_state(state)
         .layer(middleware::from_fn(origin_guard_middleware))
         .layer(TraceLayer::new_for_http())
@@ -633,7 +672,18 @@ async fn handle_mcp_post(
             jsonrpc_ok_response(req_id, result, Some(&session_id), None, None)
         }
         "tools/call" => {
-            // A header that can't be read must not turn a repeat into a fresh call.
+            // A header that can't be read or is duplicated must not turn a repeat into a fresh call.
+            if headers.get_all(HEADER_ICY_STAGE_ID).iter().count() > 1 {
+                return jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    req_id,
+                    -32600,
+                    "duplicate X-Icy-Stage-Id header",
+                    json!({ "error_code": "ICY_INVALID_STAGE_ID" }),
+                    Some(&session_id),
+                    None,
+                );
+            }
             let stage_id = match headers.get(HEADER_ICY_STAGE_ID) {
                 None => None,
                 Some(raw) => match raw.to_str().ok().and_then(|id| id.trim().parse().ok()) {
@@ -651,6 +701,17 @@ async fn handle_mcp_post(
                     }
                 },
             };
+            if headers.get_all(HEADER_ICY_REQUEST_ID).iter().count() > 1 {
+                return jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    req_id,
+                    -32600,
+                    "duplicate X-Icy-Request-Id header",
+                    json!({ "error_code": "ICY_INVALID_REQUEST_ID" }),
+                    Some(&session_id),
+                    None,
+                );
+            }
             let request_id = match headers.get(HEADER_ICY_REQUEST_ID).map(|raw| raw.to_str()) {
                 None => None,
                 Some(Ok(id)) if requests::is_valid_id(id) => Some(id.to_owned()),
@@ -749,6 +810,7 @@ async fn handle_mcp_post(
                     message: freeze_match.reason(),
                     reasons: vec!["freeze_latch_active".to_owned()],
                     session_taint: None,
+                    triggered_refusal_freeze: false,
                 };
                 return jsonrpc_error_response(
                     StatusCode::OK,
@@ -785,15 +847,52 @@ async fn handle_mcp_post(
                         Some(verdict_header_str(outcome.verdict)),
                         None,
                     ),
-                    Err(denial) => jsonrpc_error_response(
-                        StatusCode::OK,
-                        req_id,
-                        -32001,
-                        &denial.message,
-                        denial.to_error_data(),
-                        Some(&session_id),
-                        None,
-                    ),
+                    Err(denial) => {
+                        // Mirror policy/Ring-0/fail-closed-Ask refusals onto the gateway's
+                        // refusal brake / freeze latch so hammering `resources/read` freezes
+                        // `tools/call` on the same gateway even when the gate was constructed
+                        // with its own PdpEngine or shared/separate FreezeLatch.
+                        if !matches!(
+                            denial.error_code.as_str(),
+                            "ICY_FROZEN" | ERROR_CODE_RESOURCE_FETCH_UNAVAILABLE
+                        ) {
+                            if denial.triggered_refusal_freeze {
+                                // Always route through `Gateway::apply_local_freeze` even when
+                                // `freeze_latch` is shared (`Arc::ptr_eq`) so leases are revoked,
+                                // vault sessions dropped, queued approvals cancelled immediately,
+                                // held-action passes cancelled (`NotSent`), SSE broadcast emitted,
+                                // and cloud notified via `SessionPaused`.
+                                let _ = state
+                                    .gateway
+                                    .apply_local_freeze(
+                                        FreezeScope::Agent {
+                                            agent_id: agent_id.clone(),
+                                        },
+                                        true,
+                                        FreezeSource::LocalAdminApi,
+                                    )
+                                    .await;
+                                state.gateway.relay().send_session_paused(
+                                    session_id.clone(),
+                                    "agent frozen after repeated refused attempts".to_owned(),
+                                );
+                            } else if !Arc::ptr_eq(gate.pdp(), state.gateway.pdp()) {
+                                state
+                                    .gateway
+                                    .note_external_refusal(&session_id, &agent_id)
+                                    .await;
+                            }
+                        }
+                        jsonrpc_error_response(
+                            StatusCode::OK,
+                            req_id,
+                            -32001,
+                            &denial.message,
+                            denial.to_error_data(),
+                            Some(&session_id),
+                            None,
+                        )
+                    }
                 }
             } else {
                 handle_resources_read_fallback(
@@ -843,6 +942,10 @@ async fn handle_resources_read_fallback(
     {
         Some(u) => u,
         None => {
+            state
+                .gateway
+                .note_external_refusal(session_id, agent_id)
+                .await;
             let denial = NonToolDenial {
                 method: METHOD_RESOURCES_READ.to_owned(),
                 verdict: Verdict::Deny,
@@ -850,6 +953,7 @@ async fn handle_resources_read_fallback(
                 message: "resources/read requires 'params.uri'".to_owned(),
                 reasons: vec!["ring0:missing_resource_uri".to_owned()],
                 session_taint: None,
+                triggered_refusal_freeze: false,
             };
             return jsonrpc_error_response(
                 StatusCode::OK,
@@ -866,6 +970,10 @@ async fn handle_resources_read_fallback(
     let classified = match validate_and_classify_resource_uri(uri) {
         Ok(c) => c,
         Err(denial) => {
+            state
+                .gateway
+                .note_external_refusal(session_id, agent_id)
+                .await;
             return jsonrpc_error_response(
                 StatusCode::OK,
                 req_id,
@@ -905,10 +1013,16 @@ async fn handle_resources_read_fallback(
                 .unwrap_or_else(|| ERROR_CODE_RESOURCE_READ_DENIED.to_owned()),
             "resources/read denied by Ring-0/PDP policy".to_owned(),
         ),
-        Verdict::Ask => (
-            ERROR_CODE_RESOURCE_READ_ASK.to_owned(),
-            "resources/read requires explicit policy approval (fail-closed)".to_owned(),
-        ),
+        Verdict::Ask => {
+            state
+                .gateway
+                .note_external_refusal(session_id, agent_id)
+                .await;
+            (
+                ERROR_CODE_RESOURCE_READ_ASK.to_owned(),
+                "resources/read requires explicit policy approval (fail-closed)".to_owned(),
+            )
+        }
         Verdict::Allow => (
             ERROR_CODE_RESOURCE_FETCH_UNAVAILABLE.to_owned(),
             "no resource provider configured for resources/read (fail-closed)".to_owned(),
@@ -922,6 +1036,7 @@ async fn handle_resources_read_fallback(
         message: msg,
         reasons: vec!["resources_read_fallback_fail_closed".to_owned()],
         session_taint: None,
+        triggered_refusal_freeze: false,
     };
     jsonrpc_error_response(
         StatusCode::OK,
@@ -943,7 +1058,7 @@ async fn handle_v1_action(
 ) -> Response {
     let agent = match state
         .agents
-        .authenticate_async(&headers, extract_unix_peer(&extensions), "")
+        .authenticate_async(&headers, extract_unix_peer(&extensions), "default-agent")
         .await
     {
         Ok(agent) => agent,
@@ -988,7 +1103,7 @@ async fn handle_v1_request(
 ) -> Response {
     let agent = match state
         .agents
-        .authenticate_async(&headers, extract_unix_peer(&extensions), "")
+        .authenticate_async(&headers, extract_unix_peer(&extensions), "default-agent")
         .await
     {
         Ok(agent) => agent,
@@ -1315,6 +1430,8 @@ async fn handle_admin_staged_release(
             let msg = err.to_string();
             let status = if msg.contains("rejected_by_stale_state") {
                 StatusCode::CONFLICT
+            } else if msg.contains("has expired") {
+                StatusCode::GONE
             } else if msg.contains("not found") {
                 StatusCode::NOT_FOUND
             } else {
@@ -1325,11 +1442,15 @@ async fn handle_admin_staged_release(
                 Json(json!({
                     "error_code": if status == StatusCode::CONFLICT {
                         "ICY_REJECTED_BY_STALE_STATE"
+                    } else if status == StatusCode::GONE {
+                        "ICY_STAGE_EXPIRED"
                     } else {
                         "ICY_STAGE_RELEASE_DENIED"
                     },
                     "status": if status == StatusCode::CONFLICT {
                         "rejected_by_stale_state"
+                    } else if status == StatusCode::GONE {
+                        "expired"
                     } else {
                         "denied"
                     },
@@ -1338,6 +1459,45 @@ async fn handle_admin_staged_release(
             )
                 .into_response()
         }
+    }
+}
+
+async fn handle_admin_staged_clear(
+    State(state): State<ServerState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Json(req): Json<AdminStagedClearRequest>,
+) -> Response {
+    if let Some(resp) = enforce_admin_auth(&state, &extensions, &headers) {
+        return resp;
+    }
+    let target = match (req.stage_id, req.all) {
+        (Some(id), false) => Some(id),
+        (None, true) => None,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "specify either `stage_id` or `all: true`, not both or neither",
+                })),
+            )
+                .into_response();
+        }
+    };
+    match state.gateway.clear_staged_actions(target).await {
+        Ok(stage_ids) => (
+            StatusCode::OK,
+            Json(AdminStagedClearResponse {
+                cleared: stage_ids.len(),
+                stage_ids,
+            }),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }
 

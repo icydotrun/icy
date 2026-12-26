@@ -1026,6 +1026,15 @@ async fn replay_abuse_unknown_cols_nested_canary_allowlists_escaping_and_cli() {
     //    compiled-intent reason codes MUST pass through bare and with `:tail` stripped.
     assert_eq!(allowlist_error_code("ICY_FROZEN"), "ICY_FROZEN");
     assert_eq!(allowlist_error_code("ICY_RING0_DENIED"), "ICY_RING0_DENIED");
+    for code in [
+        "ICY_NO_APPROVER_LINKED",
+        "ICY_APPROVAL_RELAY_DISCONNECTED",
+        "ICY_STAGED_QUEUE_FULL",
+        "ICY_STAGE_EXPIRED",
+        "ICY_STAGE_PERSIST_ERROR",
+    ] {
+        assert_eq!(allowlist_error_code(code), code);
+    }
     assert_eq!(allowlist_error_code("ICY_CUSTOM_CLIENT"), "unknown");
     assert_eq!(allowlist_canary_encoding("base64"), "base64");
     assert_eq!(allowlist_canary_encoding("rot13"), "unknown");
@@ -1141,6 +1150,15 @@ async fn replay_abuse_unknown_cols_nested_canary_allowlists_escaping_and_cli() {
         "intent:icy_session_forbid_rule_of_two",
         "intent:icy_session_forbid_spend_exceeded",
         "intent:icy_session_forbid_temporal_triggered",
+        "asks_after_outside_text",
+        "no_approver_staged",
+        "relay_disconnected_staged",
+        "relay_disconnected_waiting",
+        "approval_waiting_for_relay",
+        "staged_queue_cap_exceeded",
+        "staged_queue_global_cap_exceeded",
+        "unstageable_synthetic_check",
+        "decider_denied",
     ] {
         assert_eq!(allowlist_reason_code(code), code, "bare code '{code}'");
         assert_eq!(

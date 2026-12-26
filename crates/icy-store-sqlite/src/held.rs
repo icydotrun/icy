@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
-use icy_types::{HeldAction, HeldActionDecision};
+use icy_types::{HeldAction, HeldActionDecision, StagedAction};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::codec::{format_rfc3339_nanos, parse_rfc3339_utc, parse_uuid};
+use crate::codec::{encode_hex32, format_rfc3339_nanos, parse_rfc3339_utc, parse_uuid};
 use crate::{SqliteStore, StoreError};
 
 /// Yeses from the owner that this process checked, by held action.
@@ -75,6 +75,76 @@ pub struct OpenHeldAction {
 }
 
 impl SqliteStore {
+    /// Atomically inserts a Morning Outbox [`StagedAction`] and optional [`HeldAction`] inside a
+    /// single SQLite transaction (with the device's seal over the held one) so a failure writing `held_actions` never leaves an orphaned
+    /// `staged_actions` row.
+    pub async fn insert_staged_and_held_action(
+        &self,
+        action: &StagedAction,
+        held: Option<(&HeldAction, &str)>,
+    ) -> Result<(), StoreError> {
+        let canonical_call_json = serde_json::to_string(&action.canonical_call)?;
+        let precondition_json = action
+            .state_precondition
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let staged_at_str = format_rfc3339_nanos(action.staged_at);
+        let body_hex = encode_hex32(&action.body_sha256);
+        let held_encoded = held
+            .map(|(h, seal)| {
+                Ok::<_, StoreError>((
+                    h.stage_id.to_string(),
+                    serde_json::to_string(h)?,
+                    format_rfc3339_nanos(h.expires_at),
+                    seal,
+                ))
+            })
+            .transpose()?;
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO staged_actions (
+                stage_id, call_id, session_id, agent_id, namespaced_tool,
+                canonical_call_json, body_sha256, status, staged_at, updated_at,
+                state_precondition_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+        )
+        .bind(action.stage_id.to_string())
+        .bind(action.call_id.to_string())
+        .bind(&action.canonical_call.session_id)
+        .bind(&action.canonical_call.agent_id)
+        .bind(&action.canonical_call.namespaced_tool)
+        .bind(&canonical_call_json)
+        .bind(&body_hex)
+        .bind(action.status.as_str())
+        .bind(&staged_at_str)
+        .bind(&staged_at_str)
+        .bind(&precondition_json)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some((held_stage_id, request_json, expires_at, seal)) = held_encoded {
+            sqlx::query(
+                "INSERT INTO held_actions (stage_id, request_json, created_at, expires_at, seal) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(held_stage_id)
+            .bind(request_json)
+            .bind(&staged_at_str)
+            .bind(expires_at)
+            .bind(seal)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Stores what the owner is asked about a held action. Its `staged_actions` row must exist.
     pub async fn insert_held_action(
         &self,
@@ -150,8 +220,9 @@ impl SqliteStore {
             "UPDATE held_actions \
              SET approved = ?2, decided_by = ?3, auth_strength = ?4, decided_at = ?5, \
                  pass_expires_at = ?6 \
-             WHERE stage_id = ?1 AND approved IS NULL AND expires_at > ?7 \
-               AND (?2 = 0 OR frozen_at IS NULL OR frozen_at < ?5) \
+             WHERE stage_id = ?1 AND approved IS NULL \
+               AND julianday(expires_at) > julianday(?7) \
+               AND (?2 = 0 OR frozen_at IS NULL OR julianday(frozen_at) < julianday(?5)) \
                AND EXISTS (SELECT 1 FROM staged_actions s \
                            WHERE s.stage_id = ?1 AND s.status = 'pending')",
         )
@@ -219,7 +290,8 @@ impl SqliteStore {
         let mut tx = self.pool.begin().await?;
         let used = sqlx::query(
             "UPDATE held_actions SET used_at = ?3, used_call_id = ?2 \
-             WHERE stage_id = ?1 AND approved = 1 AND used_at IS NULL AND pass_expires_at > ?3 \
+             WHERE stage_id = ?1 AND approved = 1 AND used_at IS NULL \
+               AND julianday(pass_expires_at) > julianday(?3) \
                AND EXISTS (SELECT 1 FROM staged_actions s \
                            WHERE s.stage_id = ?1 AND s.status = 'pending')",
         )
@@ -251,7 +323,8 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT s.stage_id, s.agent_id, s.session_id, h.approved IS 1 AS approved \
              FROM held_actions h JOIN staged_actions s ON s.stage_id = h.stage_id \
-             WHERE h.used_at IS NULL AND COALESCE(h.pass_expires_at, h.expires_at) > ?1 \
+             WHERE h.used_at IS NULL \
+               AND julianday(COALESCE(h.pass_expires_at, h.expires_at)) > julianday(?1) \
                AND s.status = 'pending'",
         )
         .bind(format_rfc3339_nanos(now))
