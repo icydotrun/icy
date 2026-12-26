@@ -7,6 +7,7 @@ This needs a paired service that knows the messages below. It is off by default,
 ```toml
 [gateway]
 on_ask_timeout = "stage"   # hold unanswered asks
+on_no_approver = "stage"   # optional: also hold asks when no approver is reachable (default: "deny")
 
 [cloud]
 enabled = true
@@ -41,8 +42,9 @@ GET /v1/actions/<stage_id>
 
 ## What a yes covers
 
-- **One call.** The agent, the tool, the arguments and the files must be the same as when it was held. If a file or repository it depends on has changed, the call isn't sent.
+- **One call, in the same session.** The agent, the session (`Mcp-Session-Id`), the tool, the arguments, the files, and the resolved URL identity (scheme, host, port, path, and domain; rotated DNS IPs are allowed) must all match when it is repeated. If a file or repository it depends on has changed, the call isn't sent.
 - **Fifteen minutes** from when the owner answered, or less if the service sets an earlier `expires_at`.
+- **Active configuration across restarts.** If `[cloud] held_actions` is turned off or the service's verifying key is not configured after a restart, retries fail closed with `ICY_PASS_NOT_APPROVED`, `GET /v1/actions/<stage_id>` returns 404, and `GET /v1/requests/<id>` never reports `approved`.
 - **Nothing else.** Your rules, freezes, paused sessions and watch-only mode are all checked again and still win. If one of them stops the call, the yes stays unused until it runs out.
 - **A freeze ends it.** Every unused yes the freeze covers is cancelled (`not_sent`) and stays cancelled after the freeze. A yes that was given before the freeze ended isn't accepted, whenever it arrives, and icy asks again.
 - **icy keeps running.** A restart ends an unused yes (`expired`), and the agent has to ask again. A question that is still waiting stays open, unless an icy from before 0.2.0 asked it.
@@ -51,15 +53,34 @@ icy checks the owner's signature when the answer arrives and again when the yes 
 
 If the clock was far ahead during a freeze, every yes is refused until that date, also after a restart. The error says so. To fix it, correct the clock, then run `icy freeze` and `icy unfreeze` with the scope it names.
 
-A yes is marked as used before the call is sent. If icy stops in between, the status is `unknown` and the yes can't be used again.
+A yes is marked as used before the call is sent. If icy stops in between, the status is `unknown` and the yes can't be used again. Duplicate `X-Icy-Stage-Id` or `X-Icy-Request-Id` headers are rejected with HTTP 400 (`ICY_INVALID_STAGE_ID` / `ICY_INVALID_REQUEST_ID`).
+
+## Staging limits and expiry
+
+Open staged actions are capped per session at `gateway.fatigue_cap_15m` (for `on_ask_timeout = "stage"` and `on_no_approver = "stage"`) and globally at 256 (including `rule_of_two_mode = "stage"`). When a cap is reached, new calls fail closed with `ICY_STAGED_QUEUE_FULL`. These don't count as refusals, so a full queue never freezes the agent.
+
+Waiting actions expire after 24 hours (including rows created by `v0.1.0`), unless linked to an unexpired held action. Expiring is never a yes: an expired action can't be released (`ICY_STAGE_EXPIRED`), can't be used, refuses any late yes (including after a restart), and no longer counts toward the queue caps. Old rows are left untouched in the database.
+
+To clear waiting actions early, run:
+
+```bash
+icy staged clear <stage_id>   # clear one waiting action
+icy staged clear --all        # clear every waiting action
+```
+
+Clearing needs the admin password (`~/.icy/admin.token` or `ICY_ADMIN_TOKEN`), so agents can't use it. Cleared actions are marked expired and can no longer be released, used, or approved later.
 
 | Error code | Meaning |
 | --- | --- |
-| `ICY_PASS_NOT_APPROVED` | There is no yes for this action. |
+| `ICY_PASS_NOT_APPROVED` | There is no yes for this action, or held actions are off. |
 | `ICY_PASS_EXPIRED` | The yes is too old, or icy restarted after it. |
 | `ICY_PASS_USED` | The yes was already used or cancelled. |
 | `ICY_PASS_MISMATCH` | This isn't exactly the call that the owner said yes to. |
 | `ICY_REJECTED_BY_STALE_STATE` | A file or repository changed. |
+| `ICY_STAGE_EXPIRED` | The staged action is older than 24 hours (or its held action expired) and can't be released. |
+| `ICY_STAGED_QUEUE_FULL` | Open staged actions reached the per-session or global (256) limit. |
+| `ICY_INVALID_STAGE_ID` | `X-Icy-Stage-Id` is malformed or sent more than once. |
+| `ICY_INVALID_REQUEST_ID` | `X-Icy-Request-Id` is malformed or sent more than once. |
 
 ## If the agent never read the answer
 

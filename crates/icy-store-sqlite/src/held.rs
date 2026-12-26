@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
-use icy_types::{HeldAction, HeldActionDecision};
+use icy_types::{HeldAction, HeldActionDecision, StagedAction};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::codec::{format_rfc3339_nanos, parse_rfc3339_utc, parse_uuid};
+use crate::codec::{encode_hex32, format_rfc3339_nanos, parse_rfc3339_utc, parse_uuid};
 use crate::{SqliteStore, StoreError};
 
 /// Yeses from the owner that this process checked, by held action.
@@ -37,6 +37,14 @@ impl Answers {
         self.lock()
             .get_mut(&stage_id)
             .is_some_and(|answer| !std::mem::replace(&mut answer.spent, true) && answer.ends > now)
+    }
+
+    /// Ends a yes to an erased action, and forgets who said it.
+    pub(crate) fn erase(&self, stage_id: Uuid) {
+        if let Some(answer) = self.lock().get_mut(&stage_id) {
+            answer.spent = true;
+            answer.decision.decided_by.clear();
+        }
     }
 }
 
@@ -75,6 +83,76 @@ pub struct OpenHeldAction {
 }
 
 impl SqliteStore {
+    /// Atomically inserts a Morning Outbox [`StagedAction`] and optional [`HeldAction`] inside a
+    /// single SQLite transaction, so a failure writing `held_actions` never leaves an orphaned
+    /// `staged_actions` row. The held one comes with the device's seal over it.
+    pub async fn insert_staged_and_held_action(
+        &self,
+        action: &StagedAction,
+        held: Option<(&HeldAction, &str)>,
+    ) -> Result<(), StoreError> {
+        let canonical_call_json = serde_json::to_string(&action.canonical_call)?;
+        let precondition_json = action
+            .state_precondition
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let staged_at_str = format_rfc3339_nanos(action.staged_at);
+        let body_hex = encode_hex32(&action.body_sha256);
+        let held_encoded = held
+            .map(|(h, seal)| {
+                Ok::<_, StoreError>((
+                    h.stage_id.to_string(),
+                    serde_json::to_string(h)?,
+                    format_rfc3339_nanos(h.expires_at),
+                    seal,
+                ))
+            })
+            .transpose()?;
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO staged_actions (
+                stage_id, call_id, session_id, agent_id, namespaced_tool,
+                canonical_call_json, body_sha256, status, staged_at, updated_at,
+                state_precondition_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+        )
+        .bind(action.stage_id.to_string())
+        .bind(action.call_id.to_string())
+        .bind(&action.canonical_call.session_id)
+        .bind(&action.canonical_call.agent_id)
+        .bind(&action.canonical_call.namespaced_tool)
+        .bind(&canonical_call_json)
+        .bind(&body_hex)
+        .bind(action.status.as_str())
+        .bind(&staged_at_str)
+        .bind(&staged_at_str)
+        .bind(&precondition_json)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some((held_stage_id, request_json, expires_at, seal)) = held_encoded {
+            sqlx::query(
+                "INSERT INTO held_actions (stage_id, request_json, created_at, expires_at, seal) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(held_stage_id)
+            .bind(request_json)
+            .bind(&staged_at_str)
+            .bind(expires_at)
+            .bind(seal)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Stores what the owner is asked about a held action. Its `staged_actions` row must exist.
     pub async fn insert_held_action(
         &self,
@@ -135,6 +213,9 @@ impl SqliteStore {
     /// Stores a verified answer about a call that `agent_id` made in `session_id`. Returns `false`,
     /// changing nothing, if the action isn't waiting for one any more. `pass_expires_at` is ignored
     /// for a no.
+    ///
+    /// Masks email addresses in `decided_by` on write, and when denying (`approved == false`),
+    /// masks email addresses inside `request_json` atomically so denied rows retain no raw emails.
     pub async fn answer_held_action(
         &self,
         decision: &HeldActionDecision,
@@ -145,37 +226,79 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let at = now;
         let now = format_rfc3339_nanos(now);
-        let mut tx = self.pool.begin().await?;
-        let answered = sqlx::query(
-            "UPDATE held_actions \
-             SET approved = ?2, decided_by = ?3, auth_strength = ?4, decided_at = ?5, \
-                 pass_expires_at = ?6 \
-             WHERE stage_id = ?1 AND approved IS NULL AND expires_at > ?7 \
-               AND (?2 = 0 OR frozen_at IS NULL OR frozen_at < ?5) \
-               AND EXISTS (SELECT 1 FROM staged_actions s \
-                           WHERE s.stage_id = ?1 AND s.status = 'pending')",
-        )
-        .bind(decision.stage_id.to_string())
-        .bind(decision.approved)
-        .bind(&decision.decided_by)
-        .bind(decision.auth_strength.as_str())
-        .bind(format_rfc3339_nanos(decision.decided_at))
-        .bind(
-            decision
-                .approved
-                .then(|| format_rfc3339_nanos(pass_expires_at)),
-        )
-        .bind(&now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
+        let stage_id_str = decision.stage_id.to_string();
+        let masked_decided_by = crate::erasure::mask_emails_in_str(&decision.decided_by);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let masked_request_json = if !decision.approved {
+            let current_req: Option<String> = sqlx::query_scalar(
+                "SELECT request_json FROM held_actions \
+                 WHERE stage_id = ?1 AND approved IS NULL AND used_at IS NULL",
+            )
+            .bind(&stage_id_str)
+            .fetch_optional(&mut *tx)
+            .await?;
+            current_req.map(|raw| crate::erasure::mask_held_action_json(&raw))
+        } else {
+            None
+        };
+        let answered = if let Some(masked_req) = masked_request_json {
+            sqlx::query(
+                "UPDATE held_actions \
+                 SET approved = ?2, decided_by = ?3, auth_strength = ?4, decided_at = ?5, \
+                     pass_expires_at = ?6, request_json = ?8 \
+                 WHERE stage_id = ?1 AND approved IS NULL AND julianday(expires_at) > julianday(?7) \
+                   AND (?2 = 0 OR frozen_at IS NULL OR julianday(frozen_at) < julianday(?5)) \
+                   AND EXISTS (SELECT 1 FROM staged_actions s \
+                               WHERE s.stage_id = ?1 AND s.status = 'pending')",
+            )
+            .bind(&stage_id_str)
+            .bind(decision.approved)
+            .bind(&masked_decided_by)
+            .bind(decision.auth_strength.as_str())
+            .bind(format_rfc3339_nanos(decision.decided_at))
+            .bind(
+                decision
+                    .approved
+                    .then(|| format_rfc3339_nanos(pass_expires_at)),
+            )
+            .bind(&now)
+            .bind(masked_req)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1
+        } else {
+            sqlx::query(
+                "UPDATE held_actions \
+                 SET approved = ?2, decided_by = ?3, auth_strength = ?4, decided_at = ?5, \
+                     pass_expires_at = ?6 \
+                 WHERE stage_id = ?1 AND approved IS NULL AND julianday(expires_at) > julianday(?7) \
+                   AND (?2 = 0 OR frozen_at IS NULL OR julianday(frozen_at) < julianday(?5)) \
+                   AND EXISTS (SELECT 1 FROM staged_actions s \
+                               WHERE s.stage_id = ?1 AND s.status = 'pending')",
+            )
+            .bind(&stage_id_str)
+            .bind(decision.approved)
+            .bind(&masked_decided_by)
+            .bind(decision.auth_strength.as_str())
+            .bind(format_rfc3339_nanos(decision.decided_at))
+            .bind(
+                decision
+                    .approved
+                    .then(|| format_rfc3339_nanos(pass_expires_at)),
+            )
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1
+        };
         if answered && !decision.approved {
             sqlx::query(
                 "UPDATE staged_actions SET status = 'rejected_by_user', updated_at = ?2 \
                  WHERE stage_id = ?1",
             )
-            .bind(decision.stage_id.to_string())
+            .bind(&stage_id_str)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -205,6 +328,10 @@ impl SqliteStore {
 
     /// Uses up the owner's yes for `call_id`. Only one call ever gets `true`, and only that call may
     /// be sent.
+    ///
+    /// Atomically masks email addresses inside `request_json` in the same UPDATE that sets
+    /// `used_at` (while `OLD.used_at IS NULL`, before migration `0007`'s `trg_held_actions_use_once`
+    /// freezes the row permanently), preserving valid `HeldAction` JSON structure for status reads.
     pub async fn use_held_action_pass(
         &self,
         stage_id: Uuid,
@@ -216,16 +343,32 @@ impl SqliteStore {
             return Ok(false);
         }
         let now = format_rfc3339_nanos(now);
-        let mut tx = self.pool.begin().await?;
+        let stage_id_str = stage_id.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current_req: Option<String> = sqlx::query_scalar(
+            "SELECT request_json FROM held_actions \
+             WHERE stage_id = ?1 AND approved = 1 AND used_at IS NULL \
+               AND julianday(pass_expires_at) > julianday(?2)",
+        )
+        .bind(&stage_id_str)
+        .bind(&now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(raw_req) = current_req else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let masked_req = crate::erasure::mask_held_action_json(&raw_req);
         let used = sqlx::query(
-            "UPDATE held_actions SET used_at = ?3, used_call_id = ?2 \
-             WHERE stage_id = ?1 AND approved = 1 AND used_at IS NULL AND pass_expires_at > ?3 \
+            "UPDATE held_actions SET used_at = ?3, used_call_id = ?2, request_json = ?4 \
+             WHERE stage_id = ?1 AND approved = 1 AND used_at IS NULL AND julianday(pass_expires_at) > julianday(?3) \
                AND EXISTS (SELECT 1 FROM staged_actions s \
                            WHERE s.stage_id = ?1 AND s.status = 'pending')",
         )
-        .bind(stage_id.to_string())
+        .bind(&stage_id_str)
         .bind(call_id.to_string())
         .bind(&now)
+        .bind(masked_req)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -234,7 +377,7 @@ impl SqliteStore {
             sqlx::query(
                 "UPDATE staged_actions SET status = 'released', updated_at = ?2 WHERE stage_id = ?1",
             )
-            .bind(stage_id.to_string())
+            .bind(&stage_id_str)
             .bind(&now)
             .execute(&mut *tx)
             .await?;
@@ -251,7 +394,8 @@ impl SqliteStore {
         let rows = sqlx::query(
             "SELECT s.stage_id, s.agent_id, s.session_id, h.approved IS 1 AS approved \
              FROM held_actions h JOIN staged_actions s ON s.stage_id = h.stage_id \
-             WHERE h.used_at IS NULL AND COALESCE(h.pass_expires_at, h.expires_at) > ?1 \
+             WHERE h.used_at IS NULL \
+               AND julianday(COALESCE(h.pass_expires_at, h.expires_at)) > julianday(?1) \
                AND s.status = 'pending'",
         )
         .bind(format_rfc3339_nanos(now))

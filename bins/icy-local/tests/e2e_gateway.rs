@@ -1001,7 +1001,7 @@ async fn e2e_ask_approved_and_ask_denied() {
     assert!(row.verify_monotonicity());
     assert_eq!(row.pdp_verdict, Verdict::Ask);
     assert_eq!(row.final_verdict, Verdict::Ask);
-    assert_eq!(row.approved_by.as_deref(), Some("owner@example.com"));
+    assert_eq!(row.approved_by.as_deref(), Some("o***@example.com"));
 
     // --- 3. ASK Denied ---
     let client = h.http_client.clone();
@@ -2757,7 +2757,7 @@ async fn e2e_icy_decider_escalates_benign_pdp_to_ask_and_deny_and_resets_cusum_o
     assert_eq!(approved_row.final_verdict, Verdict::Ask);
     assert_eq!(
         approved_row.approved_by.as_deref(),
-        Some("owner@example.com")
+        Some("o***@example.com")
     );
 
     // 3. Benign PDP call escalated to Deny by second judge -> blocked BEFORE upstream,
@@ -3251,7 +3251,7 @@ async fn e2e_icy_decider_shadow_mode_logs_jev_probs_and_preserves_deterministic_
     assert_eq!(ask_row.pdp_verdict, Verdict::Ask);
     assert_eq!(ask_row.final_verdict, Verdict::Ask);
     assert_eq!(ask_row.jev_probs, Some(low_probs));
-    assert_eq!(ask_row.approved_by.as_deref(), Some("owner@example.com"));
+    assert_eq!(ask_row.approved_by.as_deref(), Some("o***@example.com"));
     assert!(ask_row.verify_monotonicity());
 
     h.shutdown().await;
@@ -3383,7 +3383,7 @@ async fn e2e_approval_grant_lease_enforcement_taint_ceiling_and_freeze() {
         .expect("fatigue count");
 
     // 3. Calls 2 & 3 (matching `task-1`): BOTH pass immediately via lease with ZERO extra WSS prompts!
-    let expected_lease_approver = format!("lease:owner@example.com:{grant1_id}");
+    let expected_lease_approver = format!("lease:o***@example.com:{grant1_id}");
     for (req_id, expected_http_count) in [(803_i64, 2_usize), (804_i64, 3_usize)] {
         let resp: Value = h
             .http_client
@@ -4304,7 +4304,7 @@ async fn e2e_active_decider_ask_escalation_never_bypassed_by_lease() {
         .expect("leased audit row");
     assert_eq!(
         audit.approved_by.as_deref(),
-        Some(format!("lease:owner@example.com:{grant_id}").as_str())
+        Some(format!("lease:o***@example.com:{grant_id}").as_str())
     );
     assert!(audit.verify_monotonicity());
 

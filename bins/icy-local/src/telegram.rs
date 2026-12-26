@@ -110,12 +110,18 @@ pub(crate) fn visible(text: &str) -> String {
 }
 
 /// Shortens `text` and says so, so an approver knows when part of the call is not shown.
+/// Masks any email address straddling the cut boundary BEFORE slicing so no raw cut-off email
+/// prefix is ever emitted while keeping complete recipients before the cut visible.
 fn clip(text: &str, max: usize) -> String {
     // Before counting: spelling characters out makes the text longer.
-    let text = &visible(text);
+    let text = visible(text);
+    if text.chars().count() <= max {
+        return escape_html(&text);
+    }
+    let text = icy_store_sqlite::mask_straddling_emails_at_char_limit(&text, max);
     let total = text.chars().count();
     if total <= max {
-        return escape_html(text);
+        return escape_html(&text);
     }
     let shown: String = text.chars().take(max).collect();
     format!(
@@ -571,6 +577,37 @@ mod tests {
         assert_ne!(
             approvals.get_resolution(id).map(|r| r.verdict),
             Some(Verdict::Allow)
+        );
+    }
+
+    #[test]
+    fn straddling_email_at_clip_boundary_is_masked_and_no_sha256_label() {
+        let padding = "x".repeat(MAX_ARGS_CHARS.saturating_sub(52));
+        let ev = event(
+            json!({
+                "a_to": "a@example.com",
+                "body": format!("{padding} margaret.thornbury@example.com trailing")
+            }),
+            120,
+        );
+        let q = channel(TELEGRAM_API).question("agent", &ev, Utc::now());
+        let text = q["text"].as_str().expect("text");
+        assert!(
+            text.contains("a@example.com"),
+            "complete early recipient visible: {text}"
+        );
+        assert!(
+            text.contains("m***@"),
+            "straddling email should be masked at cut boundary: {text}"
+        );
+        assert!(
+            !text.contains("margaret"),
+            "no raw local-part prefix may leak at cut: {text}"
+        );
+        assert!(text.contains("more characters not shown"), "{text}");
+        assert!(
+            !text.contains("sha256:"),
+            "no misleading sha256 label: {text}"
         );
     }
 

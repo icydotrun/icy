@@ -802,6 +802,15 @@ async fn incident_export_cli_parsing_and_sanitize_unit_invariants() {
     // Closed allowlist & sanitizer checks.
     assert_eq!(allowlist_error_code("ICY_FROZEN"), "ICY_FROZEN");
     assert_eq!(allowlist_error_code("ICY_RING0_DENIED"), "ICY_RING0_DENIED");
+    for code in [
+        "ICY_NO_APPROVER_LINKED",
+        "ICY_APPROVAL_RELAY_DISCONNECTED",
+        "ICY_STAGED_QUEUE_FULL",
+        "ICY_STAGE_EXPIRED",
+        "ICY_STAGE_PERSIST_ERROR",
+    ] {
+        assert_eq!(allowlist_error_code(code), code);
+    }
     assert_eq!(allowlist_error_code("ICY_ANYTHING_ELSE"), "unknown");
     assert_eq!(allowlist_canary_encoding("hex"), "hex");
     assert_eq!(allowlist_canary_encoding("uuencode"), "unknown");
@@ -880,6 +889,16 @@ async fn incident_export_cli_parsing_and_sanitize_unit_invariants() {
         "resource_fetch_error",
         "taint_persist_error",
         "task_epoch_taint_persist_error",
+        "asks_after_outside_text",
+        "no_approver_staged",
+        "relay_disconnected_staged",
+        "relay_disconnected_waiting",
+        "approval_waiting_for_relay",
+        "staged_queue_cap_exceeded",
+        "staged_queue_global_cap_exceeded",
+        "unstageable_synthetic_check",
+        "decider_denied",
+        "recipient_erased",
     ] {
         assert_eq!(allowlist_reason_code(code), code, "bare code {code}");
         let with_tail = format!("{code}:sensitive_detail_tail");
@@ -1157,4 +1176,186 @@ async fn incident_export_canary_nested_unknown_keys_and_missing_parent_dir() {
             "canary_tripped_json leaked forbidden value '{forbidden}'"
         );
     }
+}
+
+#[tokio::test]
+async fn incident_export_handles_masked_emails_target_hmacs_and_recipient_erasure() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("masked-erasure.db");
+    let store = SqliteStore::open(&db_path).await.expect("open db");
+
+    let audit_key = icy_store_sqlite::AuditHmacKey::from_bytes([0x42u8; 32]);
+    let alice = "alice@client-masked.example";
+    let alice_hmac = audit_key.hmac_recipient(alice);
+    let masked_alice = icy_store_sqlite::mask_email_address(alice);
+    assert_eq!(masked_alice, "a***@client-masked.example");
+
+    let call_1 = Uuid::now_v7();
+    let call_2 = Uuid::now_v7();
+    let now = Utc::now();
+
+    store
+        .append_audit(&AuditRow {
+            call_id: call_1,
+            session_id: "sess-masked-export".to_owned(),
+            agent_id: "agent-mailer".to_owned(),
+            task_id: None,
+            namespaced_tool: "mail__send".to_owned(),
+            canonical_args_sha256: audit_key.hmac_audit_args(&[0x11u8; 32]),
+            ring0_verdict: Verdict::Allow,
+            pdp_verdict: Verdict::Allow,
+            jev_probs: None,
+            second_judge_verdict: None,
+            final_verdict: Verdict::Allow,
+            decision_status: DecisionStatus::AllowedPolicy,
+            taint_state: TaintState::default(),
+            latency_ms: 5,
+            approved_by: Some(masked_alice.clone()),
+            sealed_handles_count: 0,
+            canary_tripped: None,
+            created_at: now,
+        })
+        .await
+        .expect("audit 1");
+
+    store
+        .record_event(&EventRecord {
+            call_id: call_1,
+            session_id: "sess-masked-export".to_owned(),
+            agent_id: "agent-mailer".to_owned(),
+            upstream: "mail".to_owned(),
+            tool: "send".to_owned(),
+            namespaced_tool: "mail__send".to_owned(),
+            verdict: Verdict::Allow,
+            target: Some(masked_alice.clone()),
+            metadata_json: json!({
+                "allowed": true,
+                "decision_status": "allowed_policy",
+                "approved_by": masked_alice,
+                "reasons": ["owner_approved"],
+                "target_hmacs": [alice_hmac],
+                "primary_target_hmac": alice_hmac,
+            }),
+            created_at: now,
+        })
+        .await
+        .expect("event 1");
+
+    store
+        .record_event(&EventRecord {
+            call_id: call_2,
+            session_id: "sess-masked-export".to_owned(),
+            agent_id: "agent-mailer".to_owned(),
+            upstream: "mail".to_owned(),
+            tool: "send".to_owned(),
+            namespaced_tool: "mail__send".to_owned(),
+            verdict: Verdict::Deny,
+            target: Some(icy_store_sqlite::ERASED_MARKER.to_owned()),
+            metadata_json: json!({
+                "allowed": false,
+                "decision_status": "denied",
+                "error_code": "ICY_APPROVAL_NOT_GIVEN",
+                "reasons": ["recipient_erased"],
+            }),
+            created_at: now + Duration::seconds(1),
+        })
+        .await
+        .expect("event 2");
+
+    // Pre-erasure export: target_hmacs / primary_target_hmac are recognized (not dropped unknown)
+    // and never leaked; masked email classifies as `email` without leaking `a***`.
+    let before_json = run_incident_export(&IncidentExportOptions {
+        db_path: db_path.clone(),
+        filter: IncidentFilter::Session("sess-masked-export".to_owned()),
+        output_path: None,
+        max_rows: 500,
+        max_bytes: 1_048_576,
+        key_dir: None,
+        include_pin_digests: false,
+        include_names: true,
+    })
+    .await
+    .expect("pre-erasure incident export");
+    let before_bundle: IncidentBundleV1 = serde_json::from_str(&before_json).unwrap();
+    assert_eq!(
+        before_bundle.dropped_unknown_fields_count, 0,
+        "target_hmacs/primary_target_hmac must not count as unknown fields"
+    );
+    assert!(!before_json.contains(&alice_hmac));
+    assert!(!before_json.contains("a***"));
+    let ev1 = before_bundle
+        .events
+        .iter()
+        .find(|e| e.call_id == call_1)
+        .unwrap();
+    let tr1 = ev1.target_redacted.as_ref().unwrap();
+    assert_eq!(tr1.kind, "email");
+    assert_eq!(tr1.host.as_deref(), Some("client-masked.example"));
+    let ev2 = before_bundle
+        .events
+        .iter()
+        .find(|e| e.call_id == call_2)
+        .unwrap();
+    assert_eq!(ev2.meta.reason_codes, vec!["recipient_erased".to_owned()]);
+    assert_eq!(ev2.target_redacted.as_ref().unwrap().kind, "other");
+    assert!(ev2.target_redacted.as_ref().unwrap().host.is_none());
+
+    // Now erase the recipient; subsequent export (even with --include-names) must have zero trace
+    // of the erased address, its domain, or erasure_log.subject_hmac, and zero dropped unknowns.
+    let report = store
+        .erase_recipient(
+            alice,
+            &audit_key,
+            icy_store_sqlite::ErasureOptions {
+                dry_run: false,
+                actor: "owner:test".to_owned(),
+                approvals_cancelled: 0,
+            },
+        )
+        .await
+        .expect("erase_recipient");
+    assert_eq!(report.events_scrubbed, 1);
+    store.close().await;
+
+    let after_json = run_incident_export(&IncidentExportOptions {
+        db_path,
+        filter: IncidentFilter::Session("sess-masked-export".to_owned()),
+        output_path: None,
+        max_rows: 500,
+        max_bytes: 1_048_576,
+        key_dir: None,
+        include_pin_digests: false,
+        include_names: true,
+    })
+    .await
+    .expect("post-erasure incident export");
+    let after_bundle: IncidentBundleV1 = serde_json::from_str(&after_json).unwrap();
+    assert_eq!(after_bundle.dropped_unknown_fields_count, 0);
+    for forbidden in [
+        alice,
+        "client-masked.example",
+        "a***",
+        &alice_hmac,
+        &report.subject_hmac,
+    ] {
+        assert!(
+            !after_json.contains(forbidden),
+            "post-erasure incident export leaked '{forbidden}'"
+        );
+    }
+    let after_ev1 = after_bundle
+        .events
+        .iter()
+        .find(|e| e.call_id == call_1)
+        .unwrap();
+    assert_eq!(after_ev1.target_redacted.as_ref().unwrap().kind, "other");
+    assert!(after_ev1.target_redacted.as_ref().unwrap().host.is_none());
+    assert!(
+        after_ev1
+            .target_redacted
+            .as_ref()
+            .unwrap()
+            .host_hmac
+            .is_none()
+    );
 }

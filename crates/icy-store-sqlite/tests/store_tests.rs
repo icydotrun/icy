@@ -1941,3 +1941,614 @@ async fn tables_of_an_older_icy_next_to_icys_own_are_noticed() {
     assert!(store.check_maker(&path).await.expect("icy's own"));
     store.close().await;
 }
+
+/// The docs tell the owner to stop icy and copy `icy.db`. That copy has to be complete, even if another
+/// program has the database open.
+#[tokio::test]
+async fn closing_leaves_everything_in_the_database_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("icy.db");
+    let store = SqliteStore::open(&path).await.expect("open");
+    let reader = SqliteStore::open_readonly(&path).await.expect("reader");
+    // It holds on to the file from its first read.
+    reader.last_receipt().await.expect("read");
+    sqlx::query("CREATE TABLE newest (id INTEGER)")
+        .execute(store.pool())
+        .await
+        .expect("write");
+    store.close().await;
+
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&path, &copy).expect("copy");
+    let copied = SqliteStore::open_readonly(&copy).await.expect("copied");
+    sqlx::query("SELECT id FROM newest")
+        .execute(copied.pool())
+        .await
+        .expect("the newest write is in the copy");
+    reader.close().await;
+}
+
+#[tokio::test]
+async fn count_pending_staged_actions_tracks_session_and_global_caps() {
+    use icy_store_sqlite::{CanonicalCall, StagedAction, StagedActionStatus};
+
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let now = Utc::now();
+    let make_staged = |session: &str| {
+        let call = CanonicalCall {
+            call_id: Uuid::now_v7(),
+            session_id: session.to_owned(),
+            agent_id: "agent-1".to_owned(),
+            task_id: None,
+            upstream: "gmail".to_owned(),
+            tool: "send".to_owned(),
+            namespaced_tool: "gmail__send".to_owned(),
+            canonical_args: serde_json::json!({ "to": "a@example.com" }),
+            canonical_args_sha256: [0x11u8; 32],
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+            scope_verified: true,
+            received_at: now,
+        };
+        StagedAction {
+            stage_id: Uuid::now_v7(),
+            call_id: call.call_id,
+            canonical_call: call,
+            body_sha256: [0x11u8; 32],
+            status: StagedActionStatus::Pending,
+            staged_at: now,
+            state_precondition: None,
+        }
+    };
+
+    let s1_a = make_staged("sess-cap-1");
+    let s1_b = make_staged("sess-cap-1");
+    let s2_a = make_staged("sess-cap-2");
+    store.insert_staged_action(&s1_a).await.expect("insert 1");
+    store.insert_staged_action(&s1_b).await.expect("insert 2");
+    store.insert_staged_action(&s2_a).await.expect("insert 3");
+
+    assert_eq!(
+        store
+            .count_pending_staged_actions_for_session("sess-cap-1")
+            .await
+            .expect("count s1"),
+        2
+    );
+    assert_eq!(
+        store
+            .count_pending_staged_actions_for_session("sess-cap-2")
+            .await
+            .expect("count s2"),
+        1
+    );
+    assert_eq!(
+        store
+            .count_pending_staged_actions()
+            .await
+            .expect("count global"),
+        3
+    );
+
+    // Transitioning one action to Released reduces both session and global counts.
+    assert!(
+        store
+            .update_staged_action_status(s1_a.stage_id, StagedActionStatus::Released, now)
+            .await
+            .expect("release")
+    );
+    assert_eq!(
+        store
+            .count_pending_staged_actions_for_session("sess-cap-1")
+            .await
+            .expect("count s1 after release"),
+        1
+    );
+    assert_eq!(
+        store
+            .count_pending_staged_actions()
+            .await
+            .expect("count global after release"),
+        2
+    );
+}
+
+#[tokio::test]
+async fn insert_staged_and_held_action_is_atomic_and_rolls_back_on_held_failure() {
+    use icy_store_sqlite::{CanonicalCall, StagedAction, StagedActionStatus};
+    use icy_types::{CanonicalDiff, HeldAction, TaintState};
+
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let now = Utc::now();
+    let make_call = |tool: &str| CanonicalCall {
+        call_id: Uuid::now_v7(),
+        session_id: "sess-atomic".to_owned(),
+        agent_id: "agent-atomic".to_owned(),
+        task_id: None,
+        upstream: "mock".to_owned(),
+        tool: tool.to_owned(),
+        namespaced_tool: format!("mock__{tool}"),
+        canonical_args: serde_json::json!({ "cmd": tool }),
+        canonical_args_sha256: [0x22u8; 32],
+        resolved_paths: Vec::new(),
+        resolved_urls: Vec::new(),
+        money: None,
+        scope_verified: true,
+        received_at: now,
+    };
+    let make_held = |stage_id: Uuid, call: &CanonicalCall| HeldAction {
+        stage_id,
+        agent_id: call.agent_id.clone(),
+        canonical_diff: CanonicalDiff {
+            namespaced_tool: call.namespaced_tool.clone(),
+            upstream: call.upstream.clone(),
+            tool: call.tool.clone(),
+            canonical_args: call.canonical_args.clone(),
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+        },
+        masked_fields: Vec::new(),
+        provenance: Vec::new(),
+        taint_state: TaintState::clean(),
+        body_sha256: [0x33u8; 32],
+        expires_at: now + Duration::hours(24),
+    };
+
+    // 1. Happy path: both staged_actions and held_actions commit together.
+    let call_ok = make_call("ok");
+    let ok_stage_id = Uuid::now_v7();
+    let staged_ok = StagedAction {
+        stage_id: ok_stage_id,
+        call_id: call_ok.call_id,
+        canonical_call: call_ok.clone(),
+        body_sha256: [0x22u8; 32],
+        status: StagedActionStatus::Pending,
+        staged_at: now,
+        state_precondition: None,
+    };
+    let held_ok = make_held(ok_stage_id, &call_ok);
+    store
+        .insert_staged_and_held_action(&staged_ok, Some((&held_ok, "00")))
+        .await
+        .expect("atomic insert succeeds");
+    assert!(
+        store
+            .get_staged_action(ok_stage_id)
+            .await
+            .expect("get staged")
+            .is_some()
+    );
+    assert!(
+        store
+            .held_action(ok_stage_id)
+            .await
+            .expect("get held")
+            .is_some()
+    );
+
+    // 2. Failure path: mismatched held.stage_id violates FOREIGN KEY on held_actions,
+    //    so the entire SQLite transaction MUST roll back with zero orphaned staged_actions row!
+    let call_fail = make_call("fail");
+    let fail_stage_id = Uuid::now_v7();
+    let staged_fail = StagedAction {
+        stage_id: fail_stage_id,
+        call_id: call_fail.call_id,
+        canonical_call: call_fail.clone(),
+        body_sha256: [0x22u8; 32],
+        status: StagedActionStatus::Pending,
+        staged_at: now,
+        state_precondition: None,
+    };
+    let bogus_held_id = Uuid::now_v7();
+    let held_bad_fk = make_held(bogus_held_id, &call_fail);
+    assert!(
+        store
+            .insert_staged_and_held_action(&staged_fail, Some((&held_bad_fk, "00")))
+            .await
+            .is_err(),
+        "FK violation in held_actions must fail the atomic insert"
+    );
+    assert!(
+        store
+            .get_staged_action(fail_stage_id)
+            .await
+            .expect("get staged after rollback")
+            .is_none(),
+        "failed held_actions insert must roll back staged_actions atomically"
+    );
+    assert_eq!(
+        store
+            .count_pending_staged_actions_for_session("sess-atomic")
+            .await
+            .expect("count"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn count_pending_staged_actions_only_counts_open_rows_without_mutating_old_rows() {
+    use icy_store_sqlite::{CanonicalCall, StagedAction, StagedActionStatus};
+    use icy_types::{CanonicalDiff, HeldAction, TaintState};
+
+    let store = SqliteStore::open_in_memory().await.expect("store");
+    let now = Utc::now();
+    let old_60d = now - Duration::days(60);
+    let recent_1h = now - Duration::hours(1);
+
+    let make_staged = |session: &str, staged_at: chrono::DateTime<Utc>| {
+        let call = CanonicalCall {
+            call_id: Uuid::now_v7(),
+            session_id: session.to_owned(),
+            agent_id: "agent-age".to_owned(),
+            task_id: None,
+            upstream: "mock".to_owned(),
+            tool: "send".to_owned(),
+            namespaced_tool: "mock__send".to_owned(),
+            canonical_args: serde_json::json!({ "body": "old" }),
+            canonical_args_sha256: [0x44u8; 32],
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+            scope_verified: true,
+            received_at: staged_at,
+        };
+        StagedAction {
+            stage_id: Uuid::now_v7(),
+            call_id: call.call_id,
+            canonical_call: call,
+            body_sha256: [0x44u8; 32],
+            status: StagedActionStatus::Pending,
+            staged_at,
+            state_precondition: None,
+        }
+    };
+    let make_held = |action: &StagedAction, expires_at: chrono::DateTime<Utc>| HeldAction {
+        stage_id: action.stage_id,
+        agent_id: action.canonical_call.agent_id.clone(),
+        canonical_diff: CanonicalDiff {
+            namespaced_tool: action.canonical_call.namespaced_tool.clone(),
+            upstream: action.canonical_call.upstream.clone(),
+            tool: action.canonical_call.tool.clone(),
+            canonical_args: action.canonical_call.canonical_args.clone(),
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+        },
+        masked_fields: Vec::new(),
+        provenance: Vec::new(),
+        taint_state: TaintState::clean(),
+        body_sha256: [0x55u8; 32],
+        expires_at,
+    };
+
+    // 1. 256 old (60-day-old) pending rows with no held_actions row (matching v0.1.0 rows).
+    let mut old_ids = Vec::with_capacity(256);
+    for i in 0..256 {
+        let row = make_staged(&format!("sess-old-global-{i}"), old_60d);
+        old_ids.push(row.stage_id);
+        store.insert_staged_action(&row).await.expect("insert old");
+    }
+
+    // 2. 10 old (60-day-old) pending rows in a single session + 2 recent (<24h) rows in it.
+    for _ in 0..10 {
+        let row = make_staged("sess-old-one", old_60d);
+        store
+            .insert_staged_action(&row)
+            .await
+            .expect("insert old sess");
+    }
+    for _ in 0..2 {
+        let row = make_staged("sess-old-one", recent_1h);
+        store
+            .insert_staged_action(&row)
+            .await
+            .expect("insert recent sess");
+    }
+
+    // 3. Old (>24h) row with an unanswered held_action whose expires_at is in the FUTURE -> counts!
+    let live_held_staged = make_staged("sess-held-live", old_60d);
+    let live_held = make_held(&live_held_staged, now + Duration::hours(2));
+    store
+        .insert_staged_and_held_action(&live_held_staged, Some((&live_held, "00")))
+        .await
+        .expect("insert live held");
+
+    // 4. Old (>24h) row with an unanswered held_action whose expires_at is in the PAST -> ignored!
+    let expired_held_staged = make_staged("sess-held-expired", old_60d);
+    let expired_held = make_held(&expired_held_staged, now - Duration::minutes(5));
+    store
+        .insert_staged_and_held_action(&expired_held_staged, Some((&expired_held, "00")))
+        .await
+        .expect("insert expired held");
+
+    // 4b. Recent (<24h) row whose held_action already expired -> also ignored!
+    let recent_expired_held_staged = make_staged("sess-held-recent-expired", recent_1h);
+    let recent_expired_held = make_held(&recent_expired_held_staged, now - Duration::minutes(1));
+    store
+        .insert_staged_and_held_action(
+            &recent_expired_held_staged,
+            Some((&recent_expired_held, "00")),
+        )
+        .await
+        .expect("insert recent expired held");
+
+    assert_eq!(
+        store
+            .count_open_staged_actions_at(now)
+            .await
+            .expect("open global"),
+        3,
+        "only the 2 recent rows + 1 unexpired unanswered held_action should count as open"
+    );
+    assert_eq!(
+        store
+            .count_open_staged_actions_for_session_at("sess-old-one", now)
+            .await
+            .expect("open sess-old-one"),
+        2,
+        "10 old rows in sess-old-one must not count; only the 2 recent rows count"
+    );
+    assert_eq!(
+        store
+            .count_open_staged_actions_for_session_at("sess-held-live", now)
+            .await
+            .expect("open sess-held-live"),
+        1
+    );
+    assert_eq!(
+        store
+            .count_open_staged_actions_for_session_at("sess-held-expired", now)
+            .await
+            .expect("open sess-held-expired"),
+        0
+    );
+    assert_eq!(
+        store
+            .count_open_staged_actions_for_session_at("sess-held-recent-expired", now)
+            .await
+            .expect("open sess-held-recent-expired"),
+        0
+    );
+
+    // Every single old row MUST remain untouched with status = 'pending' (never rewritten/deleted).
+    for &id in &old_ids {
+        let row = store
+            .get_staged_action(id)
+            .await
+            .expect("get old")
+            .expect("old row must still exist");
+        assert_eq!(row.status, StagedActionStatus::Pending);
+    }
+
+    // 5. Explicit owner clear of ONE row closes its staged_actions row (`expired`) AND its
+    //    unanswered held_actions row (`approved = 0, decided_by = 'owner:cleared'`), refusing any
+    //    late yes.
+    let cleared_one = store
+        .clear_pending_staged_actions(Some(live_held_staged.stage_id), now)
+        .await
+        .expect("clear one");
+    assert_eq!(cleared_one, vec![live_held_staged.stage_id]);
+    assert_eq!(
+        store
+            .get_staged_action(live_held_staged.stage_id)
+            .await
+            .expect("get")
+            .expect("exists")
+            .status,
+        StagedActionStatus::Expired
+    );
+    let held_after = store
+        .held_action(live_held_staged.stage_id)
+        .await
+        .expect("held")
+        .expect("exists");
+    assert_eq!(held_after.approved, Some(false));
+    assert_eq!(held_after.decided_by.as_deref(), Some("owner:cleared"));
+    assert_eq!(
+        store
+            .count_open_staged_actions_at(now)
+            .await
+            .expect("open after clear one"),
+        2
+    );
+
+    // 6. Explicit owner clear of ALL waiting rows clears ONLY the 2 remaining open rows and
+    //    leaves the 256 already-expired historical v0.1.0 rows untouched.
+    let cleared_all = store
+        .clear_pending_staged_actions(None, now)
+        .await
+        .expect("clear all");
+    assert_eq!(cleared_all.len(), 2);
+    assert_eq!(
+        store
+            .count_open_staged_actions_at(now)
+            .await
+            .expect("open after clear all"),
+        0
+    );
+    for id in old_ids {
+        let row = store
+            .get_staged_action(id)
+            .await
+            .expect("get old after clear all")
+            .expect("old row must remain intact");
+        assert_eq!(row.status, StagedActionStatus::Pending);
+    }
+}
+
+#[tokio::test]
+async fn clear_pending_staged_actions_serializes_with_concurrent_wal_writers() {
+    use icy_store_sqlite::{CanonicalCall, StagedAction, StagedActionStatus};
+    use icy_types::{CanonicalDiff, HeldAction, TaintState};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("wal_clear_race.sqlite");
+    let store = SqliteStore::open(&db_path).await.expect("open WAL store");
+    // Second independent connection pool against the same WAL file maximizes read-then-write
+    // snapshot upgrade pressure (`SQLITE_BUSY_SNAPSHOT` if BEGIN DEFERRED were used).
+    let store_peer = SqliteStore::open(&db_path)
+        .await
+        .expect("open second WAL pool");
+
+    let make_pair = |session: &str, now: chrono::DateTime<Utc>| {
+        let call = CanonicalCall {
+            call_id: Uuid::now_v7(),
+            session_id: session.to_owned(),
+            agent_id: "agent-wal".to_owned(),
+            task_id: None,
+            upstream: "mock".to_owned(),
+            tool: "send".to_owned(),
+            namespaced_tool: "mock__send".to_owned(),
+            canonical_args: serde_json::json!({ "body": session }),
+            canonical_args_sha256: [0x77u8; 32],
+            resolved_paths: Vec::new(),
+            resolved_urls: Vec::new(),
+            money: None,
+            scope_verified: true,
+            received_at: now,
+        };
+        let staged = StagedAction {
+            stage_id: Uuid::now_v7(),
+            call_id: call.call_id,
+            canonical_call: call,
+            body_sha256: [0x77u8; 32],
+            status: StagedActionStatus::Pending,
+            staged_at: now,
+            state_precondition: None,
+        };
+        let held = HeldAction {
+            stage_id: staged.stage_id,
+            agent_id: "agent-wal".to_owned(),
+            canonical_diff: CanonicalDiff {
+                namespaced_tool: "mock__send".to_owned(),
+                upstream: "mock".to_owned(),
+                tool: "send".to_owned(),
+                canonical_args: serde_json::json!({ "body": session }),
+                resolved_paths: Vec::new(),
+                resolved_urls: Vec::new(),
+                money: None,
+            },
+            masked_fields: Vec::new(),
+            provenance: Vec::new(),
+            taint_state: TaintState::clean(),
+            body_sha256: [0x88u8; 32],
+            expires_at: now + Duration::hours(24),
+        };
+        (staged, held)
+    };
+
+    let now = Utc::now();
+    // Seed initial pending rows so both clearers always have open rows to read and update.
+    let mut seeded = Vec::new();
+    for i in 0..32 {
+        let (staged, held) = make_pair(&format!("seed-{i}"), now);
+        seeded.push(staged.stage_id);
+        store
+            .insert_staged_and_held_action(&staged, Some((&held, "00")))
+            .await
+            .expect("seed");
+    }
+
+    let barrier = Arc::new(Barrier::new(6));
+    let mut tasks = Vec::new();
+
+    // Two concurrent writers inserting new staged+held rows across both pools.
+    for w in 0..2 {
+        let s = if w == 0 {
+            store.clone()
+        } else {
+            store_peer.clone()
+        };
+        let b = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            for i in 0..20 {
+                let (staged, held) = make_pair(&format!("writer-{w}-{i}"), Utc::now());
+                s.insert_staged_and_held_action(&staged, Some((&held, "00")))
+                    .await
+                    .expect("concurrent insert must not hit SQLITE_BUSY_SNAPSHOT");
+            }
+            Vec::<Uuid>::new()
+        }));
+    }
+
+    // Two concurrent `clear_pending_staged_actions(None, ...)` callers across both pools.
+    for c in 0..2 {
+        let s = if c == 0 {
+            store.clone()
+        } else {
+            store_peer.clone()
+        };
+        let b = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            let mut cleared_ids = Vec::new();
+            for _ in 0..10 {
+                let mut ids = s
+                    .clear_pending_staged_actions(None, Utc::now())
+                    .await
+                    .expect("concurrent clear --all must not hit SQLITE_BUSY_SNAPSHOT");
+                cleared_ids.append(&mut ids);
+            }
+            cleared_ids
+        }));
+    }
+
+    // Two concurrent single-ID clearers racing on the seeded IDs across both pools.
+    for c in 0..2 {
+        let s = if c == 0 {
+            store.clone()
+        } else {
+            store_peer.clone()
+        };
+        let ids = seeded.clone();
+        let b = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            let mut cleared_ids = Vec::new();
+            for id in ids {
+                let mut got = s
+                    .clear_pending_staged_actions(Some(id), Utc::now())
+                    .await
+                    .expect("concurrent clear one must not hit SQLITE_BUSY_SNAPSHOT");
+                cleared_ids.append(&mut got);
+            }
+            cleared_ids
+        }));
+    }
+
+    let mut seen_cleared = HashSet::new();
+    for handle in tasks {
+        for id in handle.await.expect("task join") {
+            assert!(
+                seen_cleared.insert(id),
+                "each staged row may be reported cleared at most once across concurrent clearers: {id}"
+            );
+        }
+    }
+
+    // Drain any rows inserted after the final clear wave and verify zero open rows remain.
+    let tail = store
+        .clear_pending_staged_actions(None, Utc::now())
+        .await
+        .expect("final clear");
+    for id in tail {
+        assert!(seen_cleared.insert(id), "tail duplicate cleared id: {id}");
+    }
+    assert_eq!(seen_cleared.len(), 32 + 40);
+    assert_eq!(
+        store
+            .count_pending_staged_actions()
+            .await
+            .expect("count after"),
+        0
+    );
+
+    store_peer.close().await;
+    store.close().await;
+}

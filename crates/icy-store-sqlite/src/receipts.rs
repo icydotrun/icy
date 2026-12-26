@@ -332,6 +332,18 @@ impl SqliteStore {
         Ok(self)
     }
 
+    /// Signs receipts with `signer` for one change made while icy is off. Unlike
+    /// [`Self::with_receipts`], it doesn't say that icy opened the log.
+    pub async fn with_signer(mut self, signer: ReceiptSigner) -> Result<Self, StoreError> {
+        self.receipts = Some(ReceiptLog {
+            signer,
+            shape: Arc::new(Shape::expected().await?),
+            important: Arc::new(Notify::new()),
+            written: Arc::default(),
+        });
+        Ok(self)
+    }
+
     /// The newest receipt, to copy somewhere else.
     pub async fn last_receipt(&self) -> Result<Option<Head>, StoreError> {
         last_receipt(&mut *self.pool.acquire().await?).await
@@ -827,16 +839,31 @@ impl SqliteStore {
                 erased.insert(*seq);
             }
         }
-        let mut receipt = None;
-        if !erased.is_empty() {
-            let facts = BTreeMap::from([("receipts".to_owned(), json!(erased))]);
-            receipt = self
-                .write_receipt(&mut tx, ERASED, None, facts, None, None)
-                .await?;
-        }
+        let erased: Vec<u64> = erased.into_iter().collect();
+        let receipt = self.record_erased_receipts(&mut tx, &erased).await?;
         tx.commit().await?;
         self.receipt_written(receipt, false);
         Ok(erased.len() as u64)
+    }
+
+    /// Writes the receipt that says the details of `erased` were deleted, unless there are none.
+    pub(crate) async fn record_erased_receipts(
+        &self,
+        conn: &mut SqliteConnection,
+        erased: &[u64],
+    ) -> Result<Option<Receipt>, StoreError> {
+        if erased.is_empty() {
+            return Ok(None);
+        }
+        if self.receipts.is_none() {
+            // Without that receipt, the log would look tampered with.
+            return Err(StoreError::InvalidInput(
+                "details can only be erased where receipts are signed".to_owned(),
+            ));
+        }
+        let facts = BTreeMap::from([("receipts".to_owned(), json!(erased))]);
+        self.write_receipt(conn, ERASED, None, facts, None, None)
+            .await
     }
 
     /// Checks every receipt, and every log entry against its receipt.

@@ -26,9 +26,9 @@ pub use config::{
     DEFAULT_FATIGUE_CAP_15M, DEFAULT_LISTEN_ADDR, DEFAULT_TELEMETRY_BATCH_SIZE,
     DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS, DeciderMode, DeciderSettings, DiscordConfig,
     GatewayConfig, IcyConfig, LoopBrakeConfig, MAX_TEMPORAL_WINDOW_SECS,
-    MAX_UPSTREAM_RESPONSE_BYTES, OtlpConfig, PolicyRule, SUPPORTED_CONFIG_VERSION,
-    SUPPORTED_SEALED_HANDLE_KINDS, SealedHandlesConfig, SlackConfig, SpendCapsConfig,
-    TelegramConfig, TelemetryConfig, TemporalRule, TemporalScope, UpstreamConfig,
+    MAX_UPSTREAM_RESPONSE_BYTES, NoApproverBehavior, OtlpConfig, PolicyRule,
+    SUPPORTED_CONFIG_VERSION, SUPPORTED_SEALED_HANDLE_KINDS, SealedHandlesConfig, SlackConfig,
+    SpendCapsConfig, TelegramConfig, TelemetryConfig, TemporalRule, TemporalScope, UpstreamConfig,
     UpstreamTransport, WebhookConfig, load_extra_cedar_policies, parse_config, runs_commands,
 };
 pub use error::{ConfigError, FloorViolation};

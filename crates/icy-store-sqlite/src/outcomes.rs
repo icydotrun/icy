@@ -81,13 +81,17 @@ impl SqliteStore {
     }
 
     /// Appends the result of a call recorded by [`Self::record_call_started`].
+    ///
+    /// Masks any email addresses in `detail` BEFORE cutting at `MAX_DETAIL_CHARS` so append-only
+    /// `call_outcomes` rows never store raw or cut-off recipient email prefixes.
     pub async fn record_call_result(
         &self,
         call_id: Uuid,
         outcome: CallOutcome,
         detail: Option<&str>,
     ) -> Result<(), StoreError> {
-        let detail = detail.map(|d| d.chars().take(MAX_DETAIL_CHARS).collect::<String>());
+        let detail =
+            detail.map(|d| crate::erasure::truncate_with_masked_emails(d, MAX_DETAIL_CHARS));
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let entry = [
             ("call_id", call_id.to_string().into()),

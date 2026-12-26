@@ -1751,3 +1751,259 @@ verdict = "allow"
         }
     }
 }
+
+#[tokio::test]
+async fn loop_brake_refunds_policy_and_ring0_denies_without_weakening_refusal_brake() {
+    let toml = r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[loop_brake]
+max_calls_per_tool = 2
+max_calls_per_agent = 2
+max_refused_per_agent = 3
+freeze_after_refused = 5
+
+[[rules]]
+agent = "*"
+tools = ["files__read_file"]
+verdict = "allow"
+
+[[rules]]
+agent = "*"
+tools = ["shell__exec"]
+verdict = "deny"
+"#;
+    let engine = build_engine(toml).await;
+    let now = fixed_time();
+
+    // 1. Policy-denied calls automatically refund inside PdpEngine::evaluate and leak 0 tracking entries.
+    for _ in 0..4 {
+        let call = make_call("sess-1", "agent-a", "shell", "exec", now);
+        let dec = engine
+            .evaluate(&PdpRequest::new(call, Verdict::Allow))
+            .await
+            .expect("eval deny");
+        assert_eq!(dec.final_verdict, Verdict::Deny);
+        assert_eq!(engine.active_loop_brake_reservations(), 0);
+    }
+
+    // 2. Ring-0 denied calls on an otherwise-allowed tool also refund automatically.
+    for _ in 0..4 {
+        let call = make_call("sess-1", "agent-a", "files", "read_file", now);
+        let dec = engine
+            .evaluate(&PdpRequest::new(call, Verdict::Deny))
+            .await
+            .expect("eval ring0 deny");
+        assert_eq!(dec.final_verdict, Verdict::Deny);
+        assert_eq!(engine.active_loop_brake_reservations(), 0);
+    }
+
+    // 3. Subsequent allowed calls still have their full budget of 2!
+    for _ in 0..2 {
+        let call = make_call("sess-1", "agent-a", "files", "read_file", now);
+        let dec = engine
+            .evaluate(&PdpRequest::new(call.clone(), Verdict::Allow))
+            .await
+            .expect("eval allow");
+        assert_eq!(dec.final_verdict, Verdict::Allow, "{:?}", dec.reasons);
+        engine.commit_loop_brake(call.call_id).expect("commit");
+        assert_eq!(engine.active_loop_brake_reservations(), 0);
+    }
+
+    // 4. The 3rd allowed call exceeds the budget (Ask via icy_loop_brake / icy_agent_call_brake),
+    //    and refunding it keeps the budget exact at 2.
+    let over = make_call("sess-1", "agent-a", "files", "read_file", now);
+    let over_dec = engine
+        .evaluate(&PdpRequest::new(over.clone(), Verdict::Allow))
+        .await
+        .expect("eval over");
+    assert_eq!(over_dec.final_verdict, Verdict::Ask);
+    assert!(
+        over_dec
+            .triggered_temporal_rules
+            .iter()
+            .any(|r| r == icy_pdp::LOOP_BRAKE_RULE_NAME)
+    );
+    assert!(engine.refund_loop_brake(over.call_id).expect("refund"));
+    // Idempotent second refund returns false.
+    assert!(!engine.refund_loop_brake(over.call_id).expect("refund2"));
+    assert_eq!(engine.active_loop_brake_reservations(), 0);
+
+    // 5. Refusal hammering brake is completely independent of action-budget refunds.
+    assert!(!engine.record_refusal("agent-b", now).expect("ref1"));
+    assert!(!engine.record_refusal("agent-b", now).expect("ref2"));
+    assert!(!engine.record_refusal("agent-b", now).expect("ref3"));
+    let escalated = engine
+        .evaluate(&PdpRequest::new(
+            make_call("sess-2", "agent-b", "files", "read_file", now),
+            Verdict::Allow,
+        ))
+        .await
+        .expect("eval escalated");
+    assert_eq!(escalated.final_verdict, Verdict::Ask);
+    assert!(
+        escalated
+            .triggered_temporal_rules
+            .iter()
+            .any(|r| r == icy_pdp::REFUSAL_BRAKE_RULE_NAME)
+    );
+    assert!(!engine.record_refusal("agent-b", now).expect("ref4"));
+    assert!(engine.record_refusal("agent-b", now).expect("ref5 freezes"));
+}
+
+#[tokio::test]
+async fn loop_brake_raii_guard_settles_fail_closed_on_drop_and_supports_multi_slot_call_id() {
+    let toml = r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[loop_brake]
+max_calls_per_tool = 2
+max_calls_per_agent = 2
+
+[[rules]]
+agent = "*"
+tools = ["files__read_file"]
+verdict = "allow"
+"#;
+    let engine = build_engine(toml).await;
+    let now = fixed_time();
+
+    // 1. Dropping LoopBrakeGuard unsettled settles fail-closed (keeps slot consumed, drops tracking).
+    let dropped_call = make_call("sess-drop", "agent-drop", "files", "read_file", now);
+    let dec = engine
+        .evaluate(&PdpRequest::new(dropped_call.clone(), Verdict::Allow))
+        .await
+        .expect("eval");
+    assert_eq!(dec.final_verdict, Verdict::Allow);
+    assert_eq!(engine.active_loop_brake_reservations(), 1);
+    {
+        let _guard = engine.guard_loop_brake(dropped_call.call_id);
+    }
+    assert_eq!(engine.active_loop_brake_reservations(), 0);
+    // Subsequent refund after fail-closed drop is a no-op.
+    assert!(
+        !engine
+            .refund_loop_brake(dropped_call.call_id)
+            .expect("refund after drop")
+    );
+
+    // 2. Multiple evaluations sharing one call_id (parent/child hierarchy) refund BOTH slots cleanly.
+    let shared_call = make_call("sess-hier", "child-agent", "files", "read_file", now);
+    let mut parent_call = shared_call.clone();
+    parent_call.agent_id = "parent-agent".to_owned();
+    let guard = engine.guard_loop_brake(shared_call.call_id);
+    let child_dec = engine
+        .evaluate(&PdpRequest::new(shared_call.clone(), Verdict::Allow))
+        .await
+        .expect("child eval");
+    let parent_dec = engine
+        .evaluate(&PdpRequest::new(parent_call.clone(), Verdict::Allow))
+        .await
+        .expect("parent eval");
+    assert_eq!(child_dec.final_verdict, Verdict::Allow);
+    assert_eq!(parent_dec.final_verdict, Verdict::Allow);
+    assert_eq!(engine.active_loop_brake_reservations(), 2);
+    assert!(guard.refund().expect("refund both"));
+    assert_eq!(engine.active_loop_brake_reservations(), 0);
+
+    // Both child and parent retain their full budget of 2 after refund!
+    for agent in ["child-agent", "parent-agent"] {
+        for idx in 0..2 {
+            let c = make_call(
+                &format!("sess-after-{idx}"),
+                agent,
+                "files",
+                "read_file",
+                now,
+            );
+            let d = engine
+                .evaluate(&PdpRequest::new(c.clone(), Verdict::Allow))
+                .await
+                .expect("post-refund eval");
+            assert_eq!(d.final_verdict, Verdict::Allow, "{agent} #{idx}");
+            engine.commit_loop_brake(c.call_id).expect("commit");
+        }
+    }
+}
+
+#[tokio::test]
+async fn temporal_rule_excludes_deny_by_default_but_honors_explicit_watch_verdicts_deny() {
+    let toml = r#"
+version = 1
+
+[gateway]
+listen = "127.0.0.1:8737"
+default_verdict = "ask"
+
+[[rules]]
+agent = "*"
+tools = ["files__read_file"]
+verdict = "allow"
+
+[[temporal_rules]]
+name = "default_excludes_deny"
+agent = "agent-default"
+tools = ["files__read_file"]
+window_secs = 60
+threshold = 2
+scope = "agent"
+verdict = "deny"
+
+[[temporal_rules]]
+name = "explicit_watches_deny"
+agent = "agent-explicit"
+tools = ["files__read_file"]
+window_secs = 60
+threshold = 2
+scope = "agent"
+verdict = "deny"
+watch_verdicts = ["deny"]
+"#;
+    let engine = build_engine(toml).await;
+    let now = fixed_time();
+
+    for agent in ["agent-default", "agent-explicit"] {
+        for _ in 0..2 {
+            let call = make_call("sess-t", agent, "files", "read_file", now);
+            let ev = icy_store_sqlite::EventRecord::from_canonical(&call, Verdict::Deny, None);
+            engine.store().record_event(&ev).await.expect("record deny");
+        }
+    }
+
+    let dec_default = engine
+        .evaluate(&PdpRequest::new(
+            make_call("sess-t", "agent-default", "files", "read_file", now),
+            Verdict::Allow,
+        ))
+        .await
+        .expect("eval default");
+    assert_eq!(
+        dec_default.final_verdict,
+        Verdict::Allow,
+        "omitted watch_verdicts must ignore prior deny events: {:?}",
+        dec_default.reasons
+    );
+
+    let dec_explicit = engine
+        .evaluate(&PdpRequest::new(
+            make_call("sess-t", "agent-explicit", "files", "read_file", now),
+            Verdict::Allow,
+        ))
+        .await
+        .expect("eval explicit");
+    assert_eq!(dec_explicit.final_verdict, Verdict::Deny);
+    assert!(
+        dec_explicit
+            .triggered_temporal_rules
+            .iter()
+            .any(|r| r == "explicit_watches_deny")
+    );
+}

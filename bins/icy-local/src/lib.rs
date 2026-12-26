@@ -58,8 +58,9 @@ pub use icy_intent::{
 };
 pub use icy_pdp::PdpError;
 pub use icy_store_sqlite::{
-    DryRunHit, DryRunImpactRow, IncidentFilter, IndexedAuditRow, RecentRunSummary, ReplayFilter,
-    StoreError,
+    AuditHmacKey, DryRunHit, DryRunImpactRow, ErasureChainVerification, ErasureLedgerHandle,
+    ErasureLogEntry, ErasureOptions, ErasureReport, IncidentFilter, IndexedAuditRow,
+    RecentRunSummary, ReplayFilter, StoreError,
 };
 pub use icy_types::{
     CanaryEvent, DecisionStatus, FreezeScope, RedactedAuditEvent, SealedHandle, Verdict,
@@ -69,12 +70,14 @@ pub use icy_vault::{
 };
 
 pub use crate::cli::{
-    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, IncidentCommand,
-    InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML, ServiceCommand,
-    ToolsCommand, build_incident_filter, execute_cli, format_init_output, generate_agent_token,
-    run_auditd_once, run_doctor, run_dream_list, run_dream_run, run_freeze_command, run_init,
-    run_init_with_options, run_log_local, run_login, run_mcp_admin, run_ml_status, run_ml_unlearn,
-    run_pin_refresh, run_selftest, run_up,
+    Cli, CliFreezeScope, CliHeadKind, CliVerdict, Command, DreamCommand, ErasureLogCommand,
+    IncidentCommand, InitOutput, LogCommand, LoginOutput, MlCommand, PinCommand, STARTER_ICY_TOML,
+    ServiceCommand, StagedCommand, ToolsCommand, build_incident_filter, execute_cli,
+    format_erasure_report, format_erasure_verify_output, format_init_output, generate_agent_token,
+    run_auditd_once, run_doctor, run_dream_list, run_dream_run, run_erase_recipient,
+    run_freeze_command, run_init, run_init_with_options, run_log_local, run_login, run_mcp_admin,
+    run_ml_status, run_ml_unlearn, run_pin_refresh, run_selftest, run_staged_clear, run_up,
+    run_verify_erasure_log, run_verify_erasure_log_with_options,
 };
 pub use crate::decider::{
     DeciderOutcome, IcyDeciderAdapter, NoopDecider, SemanticDecider, decider_from_settings,
@@ -89,10 +92,12 @@ pub use crate::freeze::{
     FREEZE_STATE_FILENAME, FreezeEntry, FreezeLatch, FreezeMatch, FreezeNotification, FreezeSource,
 };
 pub use crate::gateway::{
-    CheckRequest, CheckResponse, ERROR_CODE_ACTION_STAGED, ERROR_CODE_CANARY_TRIPPED,
-    ERROR_CODE_RECORD_FAILED, ERROR_CODE_SEALED_HANDLE_SINK_DENIED,
+    CheckRequest, CheckResponse, ERROR_CODE_ACTION_STAGED, ERROR_CODE_APPROVAL_RELAY_DISCONNECTED,
+    ERROR_CODE_CANARY_TRIPPED, ERROR_CODE_NO_APPROVER_LINKED, ERROR_CODE_RECORD_FAILED,
+    ERROR_CODE_SEALED_HANDLE_SINK_DENIED, ERROR_CODE_STAGED_QUEUE_FULL,
     ERROR_CODE_UPSTREAM_NOT_ALLOWED, ERROR_CODE_WATCH_ONLY, Gateway, GatewayHealth, GatewayOptions,
-    GatewayRuntimeHandle, GatewaySseEvent, ToolCallInput, ToolCallOutcome, WatchOnlyRecord,
+    GatewayRuntimeHandle, GatewaySseEvent, MAX_PENDING_STAGED_ACTIONS_GLOBAL, ToolCallInput,
+    ToolCallOutcome, WatchOnlyRecord,
 };
 pub use crate::hook::{
     DEFAULT_HOOK_GATEWAY_URL, DEFAULT_HOOK_TIMEOUT, HOOK_EXIT_ALLOW, HOOK_EXIT_BLOCKED,
@@ -113,9 +118,10 @@ pub use crate::ingress::{
     origin_guard_middleware, sha256_token_bytes, sha256_token_hex, validate_loopback_origin,
 };
 pub use crate::keys::{
-    ADMIN_TOKEN_FILENAME, ArgsHashKey, DEVICE_KEY_FILENAME, DEVICE_META_FILENAME,
-    DeviceIdentityMetadata, DeviceKeyPair, build_pairing_url, load_admin_token,
-    load_or_create_admin_token, parse_verifying_key_hex,
+    ADMIN_TOKEN_FILENAME, AUDIT_HMAC_KEY_FILENAME, ArgsHashKey, DEVICE_KEY_FILENAME,
+    DEVICE_META_FILENAME, DeviceIdentityMetadata, DeviceKeyPair, build_pairing_url,
+    generate_audit_hmac_key, load_admin_token, load_audit_hmac_key, load_or_create_admin_token,
+    load_or_generate_audit_hmac_key, parse_verifying_key_hex,
 };
 pub use crate::mcp::{
     ClassifiedResourceUri, ConfinedFileResourceFetcher, DenyAllResourceFetcher,
@@ -152,8 +158,8 @@ pub use crate::pin_update::{
 };
 pub use crate::policy_sync::{apply_policy_sync_frame, apply_policy_sync_frame_with_id};
 pub use crate::relay::{
-    RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, decode_cloud_frame,
-    encode_device_frame, reconnect_backoff_ms, validate_relay_url,
+    RelayClientConfig, RelayHandle, RelayHandler, RelayTaskHandle, RelayWaitOutcome,
+    decode_cloud_frame, encode_device_frame, reconnect_backoff_ms, validate_relay_url,
 };
 pub use crate::replay::{
     DEFAULT_REPLAY_MAX_ROWS, HARD_MAX_REPLAY_ROWS, MAX_REPLAY_ESCAPED_NAME_CHARS,
@@ -170,7 +176,8 @@ pub use crate::selftest::{
     ReleaseProofReport, SelfTestCase, format_selftest_report, run_selftest_suite,
 };
 pub use crate::server::{
-    AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest, AdminLabelsClearResponse,
+    AdminEraseRequest, AdminFreezeRequest, AdminFreezeResponse, AdminLabelsClearRequest,
+    AdminLabelsClearResponse, AdminStagedClearRequest, AdminStagedClearResponse,
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_MAX_BODY_BYTES, ServerConfig, bind_and_serve, build_router,
     serve_on_listener,
 };

@@ -51,6 +51,8 @@ pub enum ResolutionReason {
     Expired,
     /// Cancelled immediately by a `FREEZE` command covering this call.
     Frozen { scope: FreezeScope },
+    /// Cancelled immediately because a recipient referenced by this approval was erased.
+    RecipientErased,
     /// Outbound cloud relay disconnected while approval was pending.
     RelayDisconnected,
     /// Incoming decision failed signature, `body_sha256`, or validity verification.
@@ -1010,6 +1012,73 @@ impl ApprovalController {
             Vec::new()
         };
         Ok((scope, active, denied))
+    }
+
+    /// Counts currently pending approvals whose info matches `predicate` without mutating state.
+    #[must_use]
+    pub fn count_pending_matching<F>(&self, mut predicate: F) -> usize
+    where
+        F: FnMut(&PendingApprovalInfo) -> bool,
+    {
+        let Ok(guard) = self.state.lock() else {
+            return 0;
+        };
+        guard
+            .pending
+            .iter()
+            .filter(|&(call_id, entry)| {
+                let info = PendingApprovalInfo {
+                    call_id: *call_id,
+                    session_id: entry.session_id.clone(),
+                    agent_id: entry.agent_id.clone(),
+                    event: entry.event.clone(),
+                    created_at: entry.created_at,
+                    expires_at: entry.expires_at,
+                };
+                predicate(&info)
+            })
+            .count()
+    }
+
+    /// Immediately fails closed all pending approvals matching `predicate` to `Verdict::Deny`
+    /// with [`ResolutionReason::RecipientErased`], recording a monotone `Deny` floor so no later
+    /// signed `Allow` decision (or Telegram/Slack/Discord tap) can ever approve or execute them.
+    pub fn deny_pending_matching<F>(
+        &self,
+        now: DateTime<Utc>,
+        mut predicate: F,
+    ) -> Vec<ApprovalResolution>
+    where
+        F: FnMut(&PendingApprovalInfo) -> bool,
+    {
+        let Ok(mut guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        let matching_ids: Vec<Uuid> = guard
+            .pending
+            .iter()
+            .filter_map(|(&call_id, entry)| {
+                let info = PendingApprovalInfo {
+                    call_id,
+                    session_id: entry.session_id.clone(),
+                    agent_id: entry.agent_id.clone(),
+                    event: entry.event.clone(),
+                    created_at: entry.created_at,
+                    expires_at: entry.expires_at,
+                };
+                predicate(&info).then_some(call_id)
+            })
+            .collect();
+
+        let mut resolutions = Vec::with_capacity(matching_ids.len());
+        for call_id in matching_ids {
+            let resolution =
+                ApprovalResolution::denied(call_id, ResolutionReason::RecipientErased, now);
+            if let Some(res) = guard.resolve_pending(call_id, resolution) {
+                resolutions.push(res);
+            }
+        }
+        resolutions
     }
 
     /// Immediately fails closed all pending approvals to `Verdict::Deny` when the outbound cloud

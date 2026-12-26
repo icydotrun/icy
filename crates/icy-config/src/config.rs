@@ -375,6 +375,27 @@ pub struct WebhookConfig {
     pub secret_env: Option<String>,
 }
 
+/// Action taken when a live `ASK` cannot reach an approver (no direct channel such as
+/// Telegram/Slack/Discord is configured, and either no `cloud_verifying_key` is linked or the
+/// outbound approval relay is disconnected).
+///
+/// Defaults fail-closed to [`NoApproverBehavior::Deny`]; never permits allowing a call.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoApproverBehavior {
+    /// Fail closed immediately with a clear, actionable owner-facing reason (strict default).
+    #[default]
+    Deny,
+    /// Hold the call durably in the Morning Outbox (`staged_actions`) and notify the owner;
+    /// never executes until explicitly released.
+    Stage,
+    /// When `[cloud] enabled = true` and a cloud verifying key is linked at runtime, queue the
+    /// pending approval locally up to `approval_timeout_secs` and dispatch it on relay reconnect.
+    /// Fails closed if no cloud verifying key is configured at runtime, on expiry, on freeze,
+    /// or on disconnect after delivery.
+    Wait,
+}
+
 /// `[gateway]` configuration section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -404,6 +425,9 @@ pub struct GatewayConfig {
     /// Action taken when a synchronous `ASK` hits `approval_timeout_secs` (`"deny"` default, or `"stage"`).
     #[serde(default)]
     pub on_ask_timeout: icy_types::AskTimeoutBehavior,
+    /// Action taken when a live `ASK` has no reachable approver (`"deny"` default, `"stage"`, or `"wait"`).
+    #[serde(default)]
+    pub on_no_approver: NoApproverBehavior,
     /// Require WebAuthn Passkey (`AuthStrength::Passkey`) to mint multi-use scoped leases (defaults to `true`).
     #[serde(default = "default_true")]
     pub require_passkey_for_leases: bool,
@@ -423,6 +447,7 @@ impl Default for GatewayConfig {
             allow_non_loopback: false,
             rule_of_two_mode: icy_types::RuleOfTwoMode::default(),
             on_ask_timeout: icy_types::AskTimeoutBehavior::default(),
+            on_no_approver: NoApproverBehavior::default(),
             require_passkey_for_leases: true,
             allow_totp_for_leases: false,
         }
@@ -554,6 +579,10 @@ pub struct UpstreamConfig {
     /// all of them. Paths that look secret count as private without being listed.
     #[serde(default)]
     pub private_tools: Vec<String>,
+    /// Tools on this upstream that ask first once the agent, or its team, has read outside text,
+    /// even if a rule allows them. `"*"` means all of them.
+    #[serde(default)]
+    pub ask_after_outside_text: Vec<String>,
     /// Whether this server's answers count as text from outside. `untrusted` unless you say
     /// otherwise: set `trusted` only if nobody else can write what it returns.
     #[serde(default)]
@@ -607,20 +636,24 @@ pub struct DeciderSettings {
     pub api_key_file: Option<PathBuf>,
 }
 
-/// `[loop_brake]`: per-tool Action Budget over a short sliding window, on by default.
+/// `[loop_brake]`: per-tool and per-agent Action Budgets over a short sliding window, on by
+/// default.
 ///
-/// Counts attempts (allowed or not) of one tool in one session. It limits actions only and has
-/// nothing to do with tokens or money.
+/// `max_calls_per_tool` and `max_calls_per_agent` count non-refused calls (refused calls and
+/// unapproved/timed-out asks are refunded so refusals cannot exhaust the action budget and lock
+/// out subsequent allowed calls). `max_refused_per_agent` and `freeze_after_refused` separately
+/// count refused calls so an agent hammering a refused rule still escalates and freezes. It
+/// limits actions only and has nothing to do with tokens or money.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LoopBrakeConfig {
-    /// Attempts of the same tool allowed per session inside `window_secs`.
+    /// Non-refused calls of the same tool allowed per session inside `window_secs`.
     pub max_calls_per_tool: u32,
     /// Sliding window in seconds.
     pub window_secs: u64,
     /// Verdict once the budget is exceeded (`"ask"` or `"deny"`).
     pub verdict: Verdict,
-    /// Attempts allowed per agent inside `window_secs`, across every tool and session, so
+    /// Non-refused calls allowed per agent inside `window_secs`, across every tool and session, so
     /// opening new sessions or rotating tools does not reset the budget.
     pub max_calls_per_agent: u32,
     /// Refused attempts per agent inside `refused_window_secs` before every call escalates.
@@ -832,6 +865,9 @@ pub struct TemporalRule {
     /// Escalation verdict when triggered (`"ask"` or `"deny"`; never `"allow"`).
     pub verdict: Verdict,
     /// Optional filter on historical `events.verdict` values (must be non-empty if specified).
+    /// When omitted (`None`), refused (`"deny"`) events are excluded by default so refusals do
+    /// not exhaust rate-limit budgets and lock out subsequent allowed calls; set
+    /// `watch_verdicts = ["deny"]` (or include `"deny"` explicitly) to count refusals.
     #[serde(default)]
     pub watch_verdicts: Option<Vec<Verdict>>,
 }
@@ -1028,6 +1064,16 @@ impl IcyConfig {
                  or explicitly set gateway.allow_non_loopback = true",
                 self.gateway.listen
             )));
+        }
+
+        if self.gateway.on_no_approver == NoApproverBehavior::Wait
+            && !self.cloud.as_ref().is_some_and(|c| c.enabled)
+        {
+            return Err(ConfigError::Validation(
+                "gateway.on_no_approver = 'wait' requires [cloud] enabled = true \
+                 (use 'deny' or 'stage' when no approval relay is enabled)"
+                    .to_string(),
+            ));
         }
 
         if let Some(dir) = &self.gateway.extra_cedar_dir {
@@ -1316,6 +1362,7 @@ impl IcyConfig {
                 .iter()
                 .chain(upstream.mutating_tools.iter())
                 .chain(upstream.private_tools.iter())
+                .chain(upstream.ask_after_outside_text.iter())
             {
                 if tool != "*"
                     && !TOOL_PART_RE.is_match(tool)

@@ -15,8 +15,9 @@ use icy_approve::{
 };
 use icy_store_sqlite::{CallOutcome, HeldActionRecord, SqliteStore};
 use icy_types::{
-    CanonicalCall, FreezeScope, HeldAction, HeldActionDecision, HeldActionResult, HeldActionStatus,
-    ProvenanceEntry, StagedAction, StagedActionStatus, StatePrecondition, TaintState,
+    CanonicalCall, CanonicalUrl, FreezeScope, HeldAction, HeldActionDecision, HeldActionResult,
+    HeldActionStatus, ProvenanceEntry, StagedAction, StagedActionStatus, StatePrecondition,
+    TaintState,
 };
 use icy_vault::{RedactedField, RedactionKey, redact_canonical_diff};
 use serde_json::{Map, Value, json};
@@ -383,6 +384,21 @@ pub(crate) async fn apply_decision(
     }
 }
 
+/// Compares resolved URL identities without ephemeral `resolved_ips`, because round-robin/CDN
+/// DNS responses can rotate or reorder IPs between staging and retry while Ring-0 `UrlGuard`
+/// independently re-validates every live IP on retry.
+fn same_resolved_urls(a: &[CanonicalUrl], b: &[CanonicalUrl]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            lhs.original == rhs.original
+                && lhs.normalized == rhs.normalized
+                && lhs.scheme == rhs.scheme
+                && lhs.host_ascii == rhs.host_ascii
+                && lhs.registrable_domain == rhs.registrable_domain
+                && lhs.port == rhs.port
+        })
+}
+
 /// Checks that the owner said yes to exactly this call, without using the yes. Returns who said it.
 pub(crate) async fn check_pass(
     store: &SqliteStore,
@@ -417,10 +433,12 @@ pub(crate) async fn check_pass(
 
     let shown = &held.canonical_call;
     if shown.agent_id != call.agent_id
+        || shown.session_id != call.session_id
         || shown.namespaced_tool != call.namespaced_tool
         || shown.canonical_args_sha256 != call.canonical_args_sha256
         || shown.canonical_args != call.canonical_args
         || shown.resolved_paths != call.resolved_paths
+        || !same_resolved_urls(&shown.resolved_urls, &call.resolved_urls)
         || shown.money != call.money
     {
         return Err(refuse(
@@ -584,9 +602,9 @@ pub(crate) async fn status(
     stage_id: Uuid,
     now: DateTime<Utc>,
 ) -> LocalResult<Option<(HeldActionRecord, HeldActionStatus)>> {
-    let (Some(record), Some(held)) = (
+    let (Some(record), Some(staged_status)) = (
         store.held_action(stage_id).await?,
-        store.get_staged_action(stage_id).await?,
+        store.staged_action_status(stage_id).await?,
     ) else {
         return Ok(None);
     };
@@ -603,7 +621,7 @@ pub(crate) async fn status(
             Some(CallOutcome::Unknown) | None => HeldActionStatus::Unknown,
         }
     } else {
-        match (held.status, record.approved) {
+        match (staged_status, record.approved) {
             // Approved, then stopped by a freeze.
             (StagedActionStatus::RejectedByUser, Some(true)) => HeldActionStatus::NotSent,
             (StagedActionStatus::RejectedByUser, _) | (_, Some(false)) => {
@@ -875,6 +893,144 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn check_pass_rejects_mismatched_agent_session_tool_and_args() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let now = Utc::now();
+        let (call, held) = hold(&store, now).await;
+        apply_decision(&keys(), &store, &yes(&key, &held, now), now)
+            .await
+            .expect("accepted");
+
+        let mut wrong_agent = call.clone();
+        wrong_agent.agent_id = "agent-2".to_owned();
+        let mut wrong_session = call.clone();
+        wrong_session.session_id = "other-session".to_owned();
+        let mut wrong_tool = call.clone();
+        wrong_tool.namespaced_tool = "mail__delete".to_owned();
+        let mut wrong_args = call.clone();
+        wrong_args.canonical_args = json!({ "to": "b@example.com", "code": "1234" });
+        wrong_args.canonical_args_sha256 =
+            icy_canon::canonical_json_sha256(&wrong_args.canonical_args).expect("hash");
+
+        for (label, mutated) in [
+            ("wrong agent", wrong_agent),
+            ("wrong session", wrong_session),
+            ("wrong tool", wrong_tool),
+            ("wrong args", wrong_args),
+        ] {
+            let err = check_pass(&store, &keys(), held.stage_id, &mutated, now)
+                .await
+                .expect_err(label);
+            assert_eq!(err.code, ERROR_CODE_PASS_MISMATCH, "{label}");
+        }
+        assert!(
+            check_pass(&store, &keys(), held.stage_id, &call, now)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_pass_allows_rotated_dns_ips_but_rejects_url_identity_changes() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let now = Utc::now();
+        let args = json!({ "url": "https://api.example.com/v1/send" });
+        let base_url = CanonicalUrl {
+            original: "https://api.example.com/v1/send".to_owned(),
+            normalized: "https://api.example.com/v1/send".to_owned(),
+            scheme: "https".to_owned(),
+            host_ascii: "api.example.com".to_owned(),
+            registrable_domain: Some("example.com".to_owned()),
+            port: 443,
+            resolved_ips: vec!["93.184.216.34".to_owned(), "93.184.216.35".to_owned()],
+        };
+        let call = CanonicalCall {
+            call_id: Uuid::now_v7(),
+            session_id: "s-url".to_owned(),
+            agent_id: "agent-1".to_owned(),
+            task_id: None,
+            upstream: "http".to_owned(),
+            tool: "post".to_owned(),
+            namespaced_tool: "http__post".to_owned(),
+            canonical_args_sha256: icy_canon::canonical_json_sha256(&args).expect("hash"),
+            canonical_args: args,
+            resolved_paths: Vec::new(),
+            resolved_urls: vec![base_url],
+            money: None,
+            scope_verified: true,
+            received_at: now,
+        };
+        let stage_id = Uuid::now_v7();
+        let held = build_request(
+            stage_id,
+            &call,
+            Vec::new(),
+            TaintState::clean(),
+            &[],
+            &RedactionKey::new([3; 32]),
+            now,
+        )
+        .expect("request");
+        let sealed = seal(&keys().device, &held, &call, &call.session_id, None).expect("seal");
+        store
+            .insert_staged_and_held_action(
+                &StagedAction {
+                    stage_id,
+                    call_id: call.call_id,
+                    canonical_call: call.clone(),
+                    body_sha256: [0; 32],
+                    status: StagedActionStatus::Pending,
+                    staged_at: now,
+                    state_precondition: None,
+                },
+                Some((&held, sealed.as_str())),
+            )
+            .await
+            .expect("stage+hold");
+        apply_decision(&keys(), &store, &yes(&key, &held, now), now)
+            .await
+            .expect("accepted");
+
+        // DNS rotates / reorders IPs for the exact same URL -> retry MUST still pass.
+        let mut rotated_ips = call.clone();
+        rotated_ips.resolved_urls[0].resolved_ips =
+            vec!["93.184.216.99".to_owned(), "93.184.216.34".to_owned()];
+        assert_eq!(
+            check_pass(&store, &keys(), stage_id, &rotated_ips, now)
+                .await
+                .expect("rotated DNS IPs must be accepted"),
+            "owner"
+        );
+
+        // Changing host, port, scheme, normalized URL, or registrable domain MUST fail closed.
+        let mut wrong_host = call.clone();
+        wrong_host.resolved_urls[0].host_ascii = "evil.example.com".to_owned();
+        let mut wrong_port = call.clone();
+        wrong_port.resolved_urls[0].port = 8443;
+        let mut wrong_scheme = call.clone();
+        wrong_scheme.resolved_urls[0].scheme = "http".to_owned();
+        let mut wrong_norm = call.clone();
+        wrong_norm.resolved_urls[0].normalized = "https://api.example.com/v2/send".to_owned();
+        let mut wrong_domain = call.clone();
+        wrong_domain.resolved_urls[0].registrable_domain = Some("evil.test".to_owned());
+
+        for (label, mutated) in [
+            ("wrong host", wrong_host),
+            ("wrong port", wrong_port),
+            ("wrong scheme", wrong_scheme),
+            ("wrong normalized", wrong_norm),
+            ("wrong domain", wrong_domain),
+        ] {
+            let err = check_pass(&store, &keys(), stage_id, &mutated, now)
+                .await
+                .expect_err(label);
+            assert_eq!(err.code, ERROR_CODE_PASS_MISMATCH, "{label}");
+        }
     }
 
     #[tokio::test]
@@ -1645,7 +1801,7 @@ mod tests {
         };
         let calls = crate::requests::OpenCalls::default();
         let look_up = async || {
-            let found = crate::requests::record(&store, &calls, "r1", &request)
+            let found = crate::requests::record(&store, &calls, "r1", &request, true)
                 .await
                 .expect("look up");
             assert_eq!(found.call_id, repeat.call_id);
@@ -1749,5 +1905,27 @@ mod tests {
         apply_decision(&guard, &store, &yes(&key, &held, now), now)
             .await
             .expect("a yes counts again");
+    }
+
+    /// Clearing ends a yes that icy already has, whatever the database says afterwards.
+    #[tokio::test]
+    async fn clearing_an_action_ends_its_yes() {
+        let store = SqliteStore::open_in_memory().await.expect("store");
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let now = Utc::now();
+        let (call, held) = hold(&store, now).await;
+        apply_decision(&keys(), &store, &yes(&key, &held, now), now)
+            .await
+            .expect("yes");
+        let cleared = store.clear_pending_staged_actions(None, now).await;
+        assert_eq!(cleared.expect("clear"), [held.stage_id]);
+        change(
+            &store,
+            "UPDATE staged_actions SET status = 'pending' WHERE stage_id = ?1",
+            held.stage_id,
+        )
+        .await;
+        let checked = check_pass(&store, &keys(), held.stage_id, &call, now).await;
+        assert!(checked.is_err());
     }
 }

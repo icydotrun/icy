@@ -82,6 +82,9 @@ verify would report them as missing.
 Back up with `icy audit copy`, or stop icy first and copy `icy.db`. A plain copy made while icy runs can
 miss entries.
 
+To put back a backup, stop icy and delete `icy.db-wal` and `icy.db-shm` if they are there. Otherwise
+SQLite can mix newer entries into the backup. Then copy the backup to `icy.db`.
+
 If you put back a backup, or delete or replace `icy.db`, verify can't tell that from tampering and reports
 it. Tell icy that it was you:
 

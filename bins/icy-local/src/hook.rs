@@ -343,11 +343,16 @@ pub async fn evaluate_hook_stdin(raw_stdin: &str, opts: &HookOptions) -> HookDec
             ),
         };
     }
+    let detail = check_resp
+        .reason
+        .as_deref()
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
     HookDecision {
         exit_code: HOOK_EXIT_BLOCKED,
         stdout: String::new(),
         stderr: format!(
-            "[icy] Blocked (fail-closed): verdict={:?} code={code} call_id={}",
+            "[icy] Blocked (fail-closed): verdict={:?} code={code} call_id={}{detail}",
             check_resp.verdict, check_resp.call_id
         ),
     }

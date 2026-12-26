@@ -26,12 +26,13 @@ const WORKER: &str = "worker-token-0123456789abcdef";
 const HELPER: &str = "helper-token-0123456789abcdef";
 const HARNESS: &str = "harness-token-0123456789abcdef";
 const ADMIN: &str = "admin-password-0123456789abcdef";
-const TOOLS: [&str; 6] = [
+const TOOLS: [&str; 7] = [
     "read_inbox",
     "get_issue",
     "web_fetch",
     "send_note",
     "write_note",
+    "publish_note",
     "get_broken",
 ];
 
@@ -120,6 +121,7 @@ transport = "http"
 url = "http://{tools}/mcp"
 answers = "trusted"
 private_tools = ["read_inbox"]
+ask_after_outside_text = ["publish_note"]
 
 {declared}
 [[rules]]
@@ -284,6 +286,31 @@ async fn teammates_share_labels() {
 
     // An agent outside the team isn't affected.
     assert!(icy.goes_out(HARNESS, "x", "notes__send_note").await);
+}
+
+#[tokio::test]
+async fn a_listed_tool_asks_after_outside_text_alone() {
+    let icy = start_with(true, "team = \"inbox\"\n").await;
+    // Nothing private is read here, so the check for private data plus outside text never applies.
+    assert!(icy.goes_out(WORKER, "w1", "notes__publish_note").await);
+    assert!(icy.goes_out(WORKER, "w1", "notes__get_issue").await);
+    assert!(icy.goes_out(WORKER, "w1", "notes__publish_note").await);
+
+    assert!(icy.goes_out(WORKER, "w1", "desk__get_issue").await);
+    let reply = icy
+        .call_with(
+            WORKER,
+            "w1",
+            "notes__publish_note",
+            json!({ "body": "hello" }),
+        )
+        .await;
+    assert_eq!(reply["error"]["data"]["pdp_verdict"], "ask", "{reply}");
+    assert!(reply.to_string().contains("asks_after_outside_text"));
+    // It counts for a teammate and in a new session, but not for a tool that isn't listed.
+    assert!(!icy.goes_out(HELPER, "h1", "notes__publish_note").await);
+    assert!(!icy.goes_out(WORKER, "w2", "notes__publish_note").await);
+    assert!(icy.goes_out(WORKER, "w1", "notes__send_note").await);
 }
 
 #[tokio::test]

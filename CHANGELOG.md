@@ -6,11 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Before you upgrade
+- **Stop icy, then copy `icy.db`, `icy.db-wal` if it's there, and your `~/.icy` folder.** The new version adds a table, and an older icy won't open the file afterwards.
+
 ### Added
+- `icy erase-recipient` erases one person's email address from icy's records, with a preview. Nothing old changes unless you ask. [What stays](docs/recipient-erasure.md) is listed in the docs.
 - `icy incident export` writes a redacted JSON record of a session (`--session`), a single call (`--call-id`), or calls since a time (`--since`) from `icy.db`, opened read-only. Agent, tool server, tool, rule and host names are replaced with keyed hashes unless you pass `--include-names`, and tool schema pin digests are included only with `--include-pin-digests`. See `docs/incident-export.md`.
 - `icy tools size` measures the byte size, estimated token count, and advisory warning flags of tool descriptions and schemas from `icy.db` or a local JSON file (`--schema-file`), with optional `--json` output. It works offline and read-only, never prints the raw descriptions or schemas, and exits with code 2 under `--fail-on-warning` when a tool triggers a flag. See `docs/tools-size.md`.
 - `icy pin diff` compares pinned tool schemas in `icy.db` or a local `--baseline-file` against a local `--candidate-file` offline, without connecting to any tool server. It reports SHA-256 digests, description lengths, property and required-field changes, and advisory flags instead of raw descriptions or schemas, with `--upstream`, `--max-tools` and `--json`. See `docs/pin-diff-replay.md`.
 - `icy replay` shows a chronological, read-only timeline of local decisions from `icy.db`, filtered by `--session`, `--agent`, `--call-id`, `--since`, `--until` or `--verdict`, with `--json` output. By default it replaces agent, upstream, tool, rule and host names with keyed HMAC-SHA256 labels unless you pass `--include-names`, and never prints raw arguments, approver names, paths or secrets. See `docs/pin-diff-replay.md`.
+- `on_no_approver` under `[gateway]`: what icy does when a call needs a yes and nobody can be asked. `"deny"`, the default, refuses it and says why. `"stage"` holds it for later. `"wait"` waits for the paired service to reconnect, up to the approval time limit, and needs `[cloud] enabled = true`.
+- `ask_after_outside_text` under `[upstreams.<name>]`: tools that ask once an agent or its team has read outside text, even if a rule allows them. Empty by default.
+- `icy staged clear <stage_id>` and `icy staged clear --all` clear waiting actions, with the admin password.
+- Error codes `ICY_NO_APPROVER_LINKED`, `ICY_APPROVAL_RELAY_DISCONNECTED`, `ICY_STAGED_QUEUE_FULL`, `ICY_STAGE_EXPIRED`, `ICY_INVALID_STAGE_ID` and `ICY_INVALID_REQUEST_ID`.
+
+### Changed
+- Refused calls and unanswered asks no longer count against `max_calls_per_tool` and `max_calls_per_agent`. Calls that a rule or the owner refuses still count towards `max_refused_per_agent` and `freeze_after_refused`. Calls stopped because nobody could be asked, or because the queue is full, don't.
+- `[[temporal_rules]]` skip denied calls unless `watch_verdicts` includes `"deny"`.
+- `POST /v1/check` and `icy hook` answer `deny`, with the reason, when nobody can be asked. They used to answer `ask`.
+- Waiting actions expire after 24 hours. At most `gateway.fatigue_cap_15m` can wait in a session, and 256 in all.
+- Repeating a held action needs the same web address as well as the same call and session. A new IP address for the same host is fine.
+- Turning `held_actions` off, or removing the service's key, also ends the yeses that were not used yet.
+- `/v1/actions` and `/v1/requests` treat an agent without a key as `default-agent`, as `/mcp` does.
+- Thawing an agent also lets it read resources again.
+- A check that isn't approved no longer uses up the spending limit.
+- The second judge is told which risks to look for and answers without long reasoning, so it finishes in time more often.
+- New records mask email addresses. The owner still sees the full address while a question is waiting.
+
+### Fixed
+- When icy stops, it now moves its newest entries into `icy.db`, even if another program has that file open. A copy of `icy.db` made after stopping could lack them.
 
 ## [0.2.1]
 

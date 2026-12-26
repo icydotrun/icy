@@ -15,6 +15,7 @@
 mod audit;
 mod canary;
 mod codec;
+mod erasure;
 mod error;
 mod events;
 mod hardening;
@@ -45,9 +46,21 @@ use sqlx::{ConnectOptions, Connection, SqlitePool};
 
 pub use crate::audit::{DryRunHit, DryRunImpactRow, RecentRunSummary};
 pub use crate::canary::{CanaryTokenRecord, VALID_CANARY_KINDS};
+pub use crate::erasure::{
+    AuditHmacKey, ERASED_MARKER, ERASED_STAGED_CALL_JSON, ERASURE_LEDGER_FILENAME,
+    ErasureChainVerification, ErasureLedgerHandle, ErasureLogEntry, ErasureOptions, ErasureReport,
+    GENESIS_PREV_HASH, compute_erasure_row_hash, contains_email_case_insensitive,
+    contains_email_in_json, erasure_ledger_path, extract_normalized_emails,
+    extract_normalized_emails_from_json, has_symbol_prefixed_email_address,
+    has_truncated_local_tail, mask_email_address, mask_emails_in_json_value, mask_emails_in_str,
+    mask_straddling_emails_at_char_limit, normalize_recipient_email,
+    open_erasure_ledger_for_append, read_erased_recipient_ledger, record_erased_recipient_ledger,
+    replace_email_case_insensitive, replace_truncated_local_tail, sanitize_resource_uri_for_audit,
+    truncate_with_masked_emails,
+};
 pub use crate::error::StoreError;
 pub use crate::events::{EventRecord, TemporalBind, validate_readonly_temporal_sql};
-pub use crate::hardening::AgentTokenRecord;
+pub use crate::hardening::{AgentTokenRecord, STAGED_ACTION_TTL_HOURS};
 pub use crate::held::{HeldActionRecord, OpenHeldAction};
 pub use crate::incident::{
     IncidentAuditRowRaw, IncidentDryRunHitRaw, IncidentEventRowRaw, IncidentFilter,
@@ -310,8 +323,19 @@ impl SqliteStore {
         &self.pool
     }
 
-    /// Gracefully closes all connections in the pool.
+    /// Moves everything into the database file, then closes all connections in the pool.
+    ///
+    /// SQLite does this itself, unless another connection is still open. Then newer entries would stay
+    /// in the `-wal` file: a copy of `icy.db` would lack them, and a backup put in its place would
+    /// get them back.
     pub async fn close(&self) {
+        // It fails for a read-only store, or if another program is reading. Nothing is lost then.
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await
+        {
+            tracing::debug!(%err, "the -wal file wasn't emptied");
+        }
         self.pool.close().await;
     }
 }

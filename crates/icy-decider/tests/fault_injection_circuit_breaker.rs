@@ -1067,6 +1067,18 @@ async fn standard_provider_replies_are_accepted_and_questions_are_sent() {
                 .starts_with(statement)
         );
     }
+
+    // The judge answers without thinking first, and is told the risks in Laya's own words.
+    let asked = state.captured_judge_bodies.lock().unwrap()[0].clone();
+    assert_eq!(asked["thinking"], json!({"type": "disabled"}));
+    assert!(asked.get("reasoning_effort").is_none());
+    let told = asked["messages"][0]["content"].as_str().unwrap();
+    let question: Value = serde_json::from_str(icy_decider::LAYA_QUESTION_JSON).unwrap();
+    let risks = question["risk"]["criteria"].as_object().unwrap();
+    assert_eq!(risks.len(), 5);
+    for text in risks.values() {
+        assert!(told.contains(text.as_str().unwrap()), "missing: {text}");
+    }
 }
 
 #[tokio::test]

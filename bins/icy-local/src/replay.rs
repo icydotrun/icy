@@ -487,6 +487,11 @@ pub fn allowlist_error_code(raw: &str) -> &'static str {
         "ICY_CANARY_TRIPPED" => "ICY_CANARY_TRIPPED",
         "ICY_SEALED_HANDLE_SINK_DENIED" => "ICY_SEALED_HANDLE_SINK_DENIED",
         "ICY_ACTION_STAGED" => "ICY_ACTION_STAGED",
+        "ICY_NO_APPROVER_LINKED" => "ICY_NO_APPROVER_LINKED",
+        "ICY_APPROVAL_RELAY_DISCONNECTED" => "ICY_APPROVAL_RELAY_DISCONNECTED",
+        "ICY_STAGED_QUEUE_FULL" => "ICY_STAGED_QUEUE_FULL",
+        "ICY_STAGE_EXPIRED" => "ICY_STAGE_EXPIRED",
+        "ICY_STAGE_PERSIST_ERROR" => "ICY_STAGE_PERSIST_ERROR",
         "ICY_UPSTREAM_NOT_ALLOWED" => "ICY_UPSTREAM_NOT_ALLOWED",
         "ICY_WATCH_ONLY" => "ICY_WATCH_ONLY",
         "ICY_RECORD_FAILED" => "ICY_RECORD_FAILED",
@@ -682,6 +687,7 @@ pub fn allowlist_reason_code(raw: &str) -> &'static str {
         "rule_of_two_hard_gate" => "rule_of_two_hard_gate",
         "rule_of_two_staged" => "rule_of_two_staged",
         "undeclared_optional_text" => "undeclared_optional_text",
+        "asks_after_outside_text" => "asks_after_outside_text",
         "spend_negative_amount" => "spend_negative_amount",
         "spend_currency_mismatch" => "spend_currency_mismatch",
         "spend_window_underflow" => "spend_window_underflow",
@@ -708,19 +714,28 @@ pub fn allowlist_reason_code(raw: &str) -> &'static str {
         "decider_shadow_unscored" => "decider_shadow_unscored",
         "decider_shadow_second_judge" => "decider_shadow_second_judge",
         "decider_shadow_error" => "decider_shadow_error",
+        "decider_denied" => "decider_denied",
         "decider_storm_paused" => "decider_storm_paused",
         "decider_error_fail_closed" => "decider_error_fail_closed",
         "session_paused_fail_closed" => "session_paused_fail_closed",
         "fatigue_cap_session_paused" => "fatigue_cap_session_paused",
         "fatigue_paused" => "fatigue_paused",
         "missing_cloud_verifying_key" => "missing_cloud_verifying_key",
+        "no_approver_staged" => "no_approver_staged",
         "relay_disconnected" => "relay_disconnected",
+        "relay_disconnected_staged" => "relay_disconnected_staged",
+        "relay_disconnected_waiting" => "relay_disconnected_waiting",
         "relay_disconnected_fail_closed" => "relay_disconnected_fail_closed",
         "relay_send_failed" => "relay_send_failed",
+        "approval_waiting_for_relay" => "approval_waiting_for_relay",
+        "staged_queue_cap_exceeded" => "staged_queue_cap_exceeded",
+        "staged_queue_global_cap_exceeded" => "staged_queue_global_cap_exceeded",
+        "unstageable_synthetic_check" => "unstageable_synthetic_check",
         "stage_persist_error" => "stage_persist_error",
         "stage_redaction_error" => "stage_redaction_error",
         "owner_approved" => "owner_approved",
         "owner_denied" => "owner_denied",
+        "recipient_erased" => "recipient_erased",
         "approval_lease_matched" => "approval_lease_matched",
         "approval_lease_registered" => "approval_lease_registered",
         "ask_timeout_staged" => "ask_timeout_staged",
@@ -1409,7 +1424,10 @@ fn merge_event_meta(
             | "approved_by"
             | "sealed_handles_count"
             | "dry_run_matched_rules"
-            | "canary_tripped" => {}
+            | "canary_tripped"
+            | "target_hmacs"
+            | "primary_target_hmac"
+            | "target_hmac" => {}
             _ => {
                 *dropped_unknown = dropped_unknown.saturating_add(1 + count_nested_json_keys(v, 0));
             }

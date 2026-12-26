@@ -2214,18 +2214,22 @@ name = "icy-store-sqlite"
 version = "0.2.1"
 dependencies = [
  "chrono",
+ "hex",
+ "hmac",
  "icy-receipt",
  "icy-types",
  "iso_currency",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
