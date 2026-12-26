@@ -1163,6 +1163,16 @@ mod tests {
         std::fs::write(icy.db(), backup).expect("restore");
     }
 
+    /// Runs all of `sql` on one connection. Another one may still have the old names of columns, and
+    /// doesn't share a `PRAGMA`.
+    async fn run_all(store: &SqliteStore, sql: &[&'static str]) {
+        let mut connection = store.pool().acquire().await.expect("connection");
+        for sql in sql {
+            let done = sqlx::query(*sql).execute(&mut *connection).await;
+            done.expect(sql);
+        }
+    }
+
     async fn freeze(store: &SqliteStore) {
         store
             .record_freeze(&FreezeScope::Global, true, "local", Utc::now())
@@ -1173,15 +1183,11 @@ mod tests {
     /// What someone who can write `icy.db`, and nothing else, can do.
     async fn change(db: &Path, sql: &[&'static str]) {
         let store = SqliteStore::open(db).await.expect("open");
-        for sql in [
+        let first = [
             "PRAGMA foreign_keys = OFF",
             "DROP TRIGGER trg_receipts_no_delete",
-        ]
-        .iter()
-        .chain(sql)
-        {
-            sqlx::query(*sql).execute(store.pool()).await.expect(sql);
-        }
+        ];
+        run_all(&store, &[&first, sql].concat()).await;
         store.close().await;
     }
 
@@ -1508,15 +1514,17 @@ mod tests {
             .await
             .expect("noted");
         let noted = store.last_receipt().await.expect("last").expect("head");
-        for sql in [
-            "PRAGMA foreign_keys = OFF",
-            "DROP TRIGGER trg_receipts_no_delete",
-            "DROP TRIGGER trg_receipts_no_update",
-            "DELETE FROM receipt_details",
-            "DELETE FROM receipts",
-        ] {
-            sqlx::query(sql).execute(store.pool()).await.expect(sql);
-        }
+        run_all(
+            &store,
+            &[
+                "PRAGMA foreign_keys = OFF",
+                "DROP TRIGGER trg_receipts_no_delete",
+                "DROP TRIGGER trg_receipts_no_update",
+                "DELETE FROM receipt_details",
+                "DELETE FROM receipts",
+            ],
+        )
+        .await;
         for _ in 0..6 {
             freeze(&store).await;
         }
@@ -1540,12 +1548,14 @@ mod tests {
         for _ in 0..3 {
             freeze(&store).await;
         }
-        for sql in [
-            "DROP TRIGGER trg_receipts_no_update",
-            "UPDATE receipts SET body = X'FF' WHERE seq = 3",
-        ] {
-            sqlx::query(sql).execute(store.pool()).await.expect(sql);
-        }
+        run_all(
+            &store,
+            &[
+                "DROP TRIGGER trg_receipts_no_update",
+                "UPDATE receipts SET body = X'FF' WHERE seq = 3",
+            ],
+        )
+        .await;
         let key = icy.device.verifying_key();
         let lost = tasks.record.lock().await.save(&store, &key).await;
         assert!(
@@ -1604,14 +1614,16 @@ mod tests {
         let icy = Setup::new();
         let (store, mut tasks) = icy.start().await;
         freeze(&store).await;
-        for sql in [
-            "PRAGMA foreign_keys = OFF",
-            "DROP TRIGGER trg_receipts_no_delete",
-            "DELETE FROM receipt_details WHERE seq = 2",
-            "DELETE FROM receipts WHERE seq = 2",
-        ] {
-            sqlx::query(sql).execute(store.pool()).await.expect(sql);
-        }
+        run_all(
+            &store,
+            &[
+                "PRAGMA foreign_keys = OFF",
+                "DROP TRIGGER trg_receipts_no_delete",
+                "DELETE FROM receipt_details WHERE seq = 2",
+                "DELETE FROM receipts WHERE seq = 2",
+            ],
+        )
+        .await;
         // Another one takes its number, and the chain has no gap.
         freeze(&store).await;
         tasks.finish().await;
@@ -1634,11 +1646,14 @@ mod tests {
             .save(&store, &key)
             .await
             .expect("noted");
+        // One connection for both: another one may still have the old name of the column.
+        let mut connection = store.pool().acquire().await.expect("connection");
         for sql in [
             "ALTER TABLE receipts RENAME COLUMN sig TO other",
             "ALTER TABLE receipts RENAME COLUMN other TO sig",
         ] {
-            sqlx::query(sql).execute(store.pool()).await.expect(sql);
+            let done = sqlx::query(sql).execute(&mut *connection).await;
+            done.expect(sql);
             tasks
                 .record
                 .lock()
@@ -1647,6 +1662,7 @@ mod tests {
                 .await
                 .expect("save");
         }
+        drop(connection);
         tasks.finish().await;
         store.close().await;
         let (code, text) = icy.verify(None).await;
