@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [0.3.0]
 
 ### Before you upgrade
-- **Stop icy, then copy `icy.db` and your `~/.icy` folder.** The new version adds a table, and an older icy won't open the file afterwards.
+- **Stop icy, then copy `icy.db`, `icy.db-wal` if it's there, and your `~/.icy` folder.** The new version adds a table, and an older icy won't open the file afterwards.
 
 ### Added
 - `icy erase-recipient` erases one person's email address from icy's records, with a preview. Nothing old changes unless you ask. [What stays](docs/recipient-erasure.md) is listed in the docs.

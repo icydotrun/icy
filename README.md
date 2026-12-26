@@ -313,7 +313,7 @@ A tool can offer optional text fields that you never think about, and an agent c
 
 ## Upgrading
 
-Stop icy and copy `icy.db`, `icy.toml` and your `~/.icy` folder first: an older icy can't open a database that a newer one has used. Then read "Before you upgrade" in [CHANGELOG.md](CHANGELOG.md).
+Stop icy, then copy `icy.db`, `icy.db-wal` if it's there, `icy.toml` and your `~/.icy` folder first: an older icy can't open a database that a newer one has used. Then read "Before you upgrade" in [CHANGELOG.md](CHANGELOG.md).
 
 ## Commands
 
