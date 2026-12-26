@@ -1941,3 +1941,29 @@ async fn tables_of_an_older_icy_next_to_icys_own_are_noticed() {
     assert!(store.check_maker(&path).await.expect("icy's own"));
     store.close().await;
 }
+
+/// The docs tell the owner to stop icy and copy `icy.db`. That copy has to be complete, even if another
+/// program has the database open.
+#[tokio::test]
+async fn closing_leaves_everything_in_the_database_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("icy.db");
+    let store = SqliteStore::open(&path).await.expect("open");
+    let reader = SqliteStore::open_readonly(&path).await.expect("reader");
+    // It holds on to the file from its first read.
+    reader.last_receipt().await.expect("read");
+    sqlx::query("CREATE TABLE newest (id INTEGER)")
+        .execute(store.pool())
+        .await
+        .expect("write");
+    store.close().await;
+
+    let copy = dir.path().join("copy.db");
+    std::fs::copy(&path, &copy).expect("copy");
+    let copied = SqliteStore::open_readonly(&copy).await.expect("copied");
+    sqlx::query("SELECT id FROM newest")
+        .execute(copied.pool())
+        .await
+        .expect("the newest write is in the copy");
+    reader.close().await;
+}

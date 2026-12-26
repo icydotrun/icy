@@ -1153,6 +1153,16 @@ mod tests {
         }
     }
 
+    /// Puts a backup in the log's place, without what SQLite kept next to the newer log.
+    fn put_back(icy: &Setup, backup: &[u8]) {
+        for end in ["-wal", "-shm"] {
+            let mut name = icy.db().into_os_string();
+            name.push(end);
+            let _ = std::fs::remove_file(name);
+        }
+        std::fs::write(icy.db(), backup).expect("restore");
+    }
+
     async fn freeze(store: &SqliteStore) {
         store
             .record_freeze(&FreezeScope::Global, true, "local", Utc::now())
@@ -1552,7 +1562,7 @@ mod tests {
         log_with(&icy, 1).await;
         let backup = std::fs::read(icy.db()).expect("backup");
         let copied = log_with(&icy, 3).await;
-        std::fs::write(icy.db(), &backup).expect("restore");
+        put_back(&icy, &backup);
         let after = log_with(&icy, 2).await;
         assert_eq!(icy.verify(None).await.0, 1);
 
@@ -1584,7 +1594,7 @@ mod tests {
         }
 
         // A second loss needs its own yes.
-        std::fs::write(icy.db(), &backup).expect("restore");
+        put_back(&icy, &backup);
         log_with(&icy, 0).await;
         assert_eq!(icy.verify(None).await.0, 1);
     }

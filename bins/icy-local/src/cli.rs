@@ -1435,6 +1435,7 @@ pub async fn run_up(
         db_path.to_path_buf(),
     ];
 
+    let database = store.clone();
     let (gateway, mut runtime_handle) = Gateway::start(bundle, store, options).await?;
     let server_cfg = ServerConfig::for_gateway(&gateway);
     let server_cfg = match generated_admin_token {
@@ -1460,6 +1461,8 @@ pub async fn run_up(
 
     runtime_handle.shutdown().await;
     receipts.finish().await;
+    // A call that is still running can hold on to the database.
+    let _ = tokio::time::timeout(STOP_GRACE, database.close()).await;
     serve_result
 }
 

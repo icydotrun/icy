@@ -310,8 +310,19 @@ impl SqliteStore {
         &self.pool
     }
 
-    /// Gracefully closes all connections in the pool.
+    /// Moves everything into the database file, then closes all connections in the pool.
+    ///
+    /// SQLite does this itself, unless another connection is still open. Then newer entries would stay
+    /// in the `-wal` file: a copy of `icy.db` would lack them, and a backup put in its place would
+    /// get them back.
     pub async fn close(&self) {
+        // It fails for a read-only store, or if another program is reading. Nothing is lost then.
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await
+        {
+            tracing::debug!(%err, "the -wal file wasn't emptied");
+        }
         self.pool.close().await;
     }
 }

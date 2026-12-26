@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `icy pin diff` compares pinned tool schemas in `icy.db` or a local `--baseline-file` against a local `--candidate-file` offline, without connecting to any tool server. It reports SHA-256 digests, description lengths, property and required-field changes, and advisory flags instead of raw descriptions or schemas, with `--upstream`, `--max-tools` and `--json`. See `docs/pin-diff-replay.md`.
 - `icy replay` shows a chronological, read-only timeline of local decisions from `icy.db`, filtered by `--session`, `--agent`, `--call-id`, `--since`, `--until` or `--verdict`, with `--json` output. By default it replaces agent, upstream, tool, rule and host names with keyed HMAC-SHA256 labels unless you pass `--include-names`, and never prints raw arguments, approver names, paths or secrets. See `docs/pin-diff-replay.md`.
 
+### Fixed
+- When icy stops, it now moves its newest entries into `icy.db`, even if another program has that file open. A copy of `icy.db` made after stopping could lack them.
+
 ## [0.2.1]
 
 ### Changed
