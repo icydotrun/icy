@@ -1,80 +1,155 @@
-# A complete example. Copy to ~/.icy/icy.toml and adjust.
+# A complete starter example for icy 0.2.1 (schema version = 1). Adjust paths and commands.
+#
+# Copy to ./icy.toml (run `icy init` first if you want an agent key), or run
+# `icy up --config ~/.icy/icy.toml`.
+# Better: run `icy init --agent claude-code` in your project folder. It writes this starter and
+# adds an active [agents.claude-code] section with the SHA-256 hash of a freshly generated bearer
+# key (printed once). The all-zero hash at the bottom is only a placeholder so this file loads
+# as-is: replace it with the hash from `icy init` before connecting an agent.
+# Run `icy up` with cvc5 on PATH (see the README Quickstart).
+
+version = 1
+
+[gateway]
 listen = "127.0.0.1:8737"
+default_verdict = "ask"
+approval_timeout_secs = 120
+fatigue_cap_15m = 10
+# on_no_approver = "deny" # "deny" (fail-closed default), "stage" (hold in outbox), or "wait" (queue while relay reconnects)
 
-# A local MCP server that icy starts and stops for you.
-# On Windows, npm-based servers run through cmd.
-[upstreams.files]
-command = "cmd"
-args = ["/c", "npx", "-y", "@modelcontextprotocol/server-filesystem", "C:/Users/me/projects"]
-env_allow = []
-# Local files only: credentials in its arguments don't need approval. Without this line, a
-# local server's tools follow your answer to `icy upstream review` (a tool whose
-# openWorldHint is true stays outbound); a remote (url) server's tools are always outbound;
-# a tool nothing decides counts as outbound. Single tools can be set too: outbound_tools = { write_file = false }.
-outbound = false
+[cloud]
+relay_url = "wss://app.icy.run/v1/relay"
+enabled = false
 
-# A remote MCP server. The token comes from the environment, never this file.
-[upstreams.github]
-url = "https://example-mcp.invalid/mcp"
-token_env = "ICY_UPSTREAM_GITHUB_TOKEN"
+# Approve from Telegram with your own bot (made with @BotFather):
+# [telegram]
+# token_env = "ICY_TELEGRAM_TOKEN"   # the variable's name, never the token
+# chat_id = 123456789                # your user ID, or a group's (negative) ID
+# approver_ids = [123456789]         # only these users can answer
 
-# Rules for the agent named claude-code (create it with `icy agent add claude-code`).
-# Most specific match wins; on a tie, deny beats ask beats allow. Unlisted = ask.
-[agents.claude-code.tools]
-"files__read_*" = "allow"
-"files__list_*" = "allow"
-"files__search_files" = "allow"
-"files__write_file" = "ask"
-"files__move_file" = "ask"
-"github__list_*" = "allow"
-"github__get_*" = "allow"
-"github__create_issue" = "ask"
-"*__delete*" = "deny"
-"*" = "ask"
+# Approve from Discord with your own bot, in a private channel:
+# [discord]
+# token_env = "ICY_DISCORD_TOKEN"         # the variable's name, never the token
+# channel_id = "123456789012345678"
+# approver_ids = ["123456789012345678"]   # only these users can answer
 
-# Conditions on argument values. They can only tighten (rule = "ask" or "deny"); a missing or
-# unreadable argument asks. Tests: equals, glob, regex, in, not_in, domain_of, path_under.
-[[agents.claude-code.when]]
-tool = "files__write_file"
-arg = "path"
-path_under = ["/home/me/projects"]   # on Windows, e.g. "C:/Users/me/projects"
-not = true                  # writing anywhere else is denied
-rule = "deny"
+# Approve from Slack with your own app (Socket Mode on, bot scope chat:write):
+# [slack]
+# bot_token_env = "ICY_SLACK_BOT_TOKEN"   # the variables' names, never the tokens
+# app_token_env = "ICY_SLACK_APP_TOKEN"
+# channel_id = "C0123456789"              # invite the app to this channel
+# approver_ids = ["U0123456789"]          # only these users can answer
 
-[approvals]
-adapters = ["discord"]
-timeout_seconds = 120
+[spend_caps]
+currency = "USD"
+per_session_max = "100.00"
+per_agent_daily_max = "250.00"
+new_payee_requires_ask = true
 
-# Your own bot in a private channel: nothing goes through an icy server.
-[adapters.discord]
-token_env = "ICY_DISCORD_TOKEN"
-channel_id = "000000000000000000"
-approver_ids = ["000000000000000000"]   # only these users can answer
+# Example MCP upstreams (uncomment and configure before enabling).
+# Upstreams require transport = "stdio" or transport = "http"; there is no upstream token_env.
+#
+# Linux/macOS: install the server globally first:
+#   sudo npm install -g @modelcontextprotocol/server-filesystem
+# The sandbox has no network, so `npx` cannot download anything in there.
+# [upstreams.files]
+# transport = "stdio"
+# command = "mcp-server-filesystem"
+# args = ["/home/you/project"]
+# allowed_roots = ["/home/you/project"]
+# env_allow = []
+#
+# Windows: set command to node.exe and pass the server's script in args, because icy refuses
+# .cmd launchers such as npx.cmd:
+# [upstreams.files]
+# transport = "stdio"
+# command = "node.exe"
+# args = ["C:/Users/me/AppData/Roaming/npm/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "C:/Users/me/projects"]
+# allowed_roots = ["C:/Users/me/projects"]
+# env_allow = []
+#
+# A remote HTTP MCP server. This schema has no per-upstream token or header field (no token_env),
+# so use a URL that needs no secret. For an authenticated service, run a local stdio server with
+# `env_allow = ["EXAMPLE_API_KEY"]` or a loopback HTTP bridge.
+# [upstreams.notes]
+# transport = "http"
+# url = "http://127.0.0.1:9101/mcp"
+#
+# icy treats what a tool server returns as untrusted. If only your own systems write it, add:
+# answers = "trusted"
+# List the tools that return private content:
+# private_tools = ["read_email"]
+# List the tools that ask once the agent has read outside text, even if a rule allows them:
+# ask_after_outside_text = ["send"]
+# List exact tools whose output you trust not to carry outside text:
+# trusted_output_tools = ["fixed_receipt"]
+# List tools that always count as egress or as changing something:
+# egress_tools = ["fetch"]
+# mutating_tools = ["write_file"]
+# [upstreams.files.declared_text_fields]   # optional free text not listed here asks first
+# "send.body" = ["message"]
+# See the README section "Trusted tool servers" for details.
 
-# To approve by text through your own Bird account, add "sms" to approvals.adapters and fill in:
-# [adapters.sms]
-# api_key_env = "ICY_BIRD_API_KEY"
-# from = "+15550000001"        # a number your Bird workspace owns
-# to = ["+15550000002"]        # only these numbers can answer
+# Action Budgets & Loop Brakes, on by default. Going over one asks first.
+# [loop_brake]
+# max_calls_per_tool = 30        # one tool, one session, per window_secs
+# max_calls_per_agent = 120      # all tools and sessions of one agent, per window_secs
+# window_secs = 60
+# max_refused_per_agent = 20     # refused calls per refused_window_secs before every call asks
+# freeze_after_refused = 100     # refused calls per refused_window_secs that freeze the agent
+# refused_window_secs = 600
+# max_response_bytes = 8388608   # one result; larger ones are withheld
+# max_export_bytes = 33554432    # results per agent, per export_window_secs
+# max_export_rows = 50000
+# export_window_secs = 600
 
-# icy's own checks. url_guard refuses URL arguments that point at this machine, the local
-# network, cloud metadata services or icy itself: "deny" (default), "ask" or "off".
-[checks]
-url_guard = "deny"
-# Tools whose whole http/https URL argument is rewritten to the IP icy checked and resolved
-# (closes DNS rebinding for fetch-style tools; an https certificate check may then fail).
-# pin_resolved_ip = ["web__fetch"]
-# Session budgets ("off", "ask" or "deny"). Rate has no limit unless rate_per_minute is set.
-# rate_per_minute = 60
-# rate = "ask"
-loop_guard = "ask"            # same tool, identical arguments, more than loop_repeats times
-loop_repeats = 5
-loop_window_seconds = 60
-repeat_after_deny = "ask"     # after a block, same tool aimed at a different target
-repeat_after_deny_seconds = 120
+# Off by default. "shadow" scores calls and logs the result; "enforce" can also raise a verdict.
+# Laya scores every call on this computer. Unclear calls also go to a second judge at base_url:
+# their arguments, tool descriptions and recent third-party tool output, with detected secrets
+# replaced first (needs [sealed_handles] enabled = true).
+# [decider]
+# mode = "shadow"
+# laya_url = "http://127.0.0.1:8000"
+# laya_model = "<name laya-serve knows it by>"
+# base_url = "https://<second judge's provider>"
+# api_key_file = "/absolute/path/to/key"
+
+# Agents that pass work to each other: give them the same team, so what one of them reads counts
+# for all of them.
+# [agents.reader]
+# token_sha256 = "<from icy init>"
+# team = "inbox"
+# [agents.sender]
+# token_sha256 = "<from icy init>"
+# team = "inbox"
+
+[[rules]]
+agent = "*"
+tools = ["files__read_file", "files__list_directory"]
+verdict = "allow"
+
+[[rules]]
+agent = "inbox-agent"
+tools = ["gmail__send"]
+verdict = "ask"
+
+[[rules]]
+agent = "*"
+tools = ["shell__exec", "files__delete_file"]
+verdict = "deny"
+
+# Static [[rules]] entries take agent, tools, verdict, and optional name/dry_run. Tool patterns
+# are exact `<upstream>__<tool>` names, `<upstream>__*`, or `*`. There is no per-argument
+# condition syntax in [[rules]]; path/URL/shell target checks are built into icy. The gateway
+# takes the agent name from the bearer token (ICY_AGENT_TOKEN), not from the hook payload.
+
+[agents.claude-code]
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+trusted_harness = false
 
 # Copy the newest signed receipt's number and hash to a private GitHub repository, so a cut or
 # rewritten log shows in `icy audit verify`. See docs/receipts.md.
 # [receipts]
 # github_repo = "your-name/icy-receipts"
 # token_env = "ICY_RECEIPTS_TOKEN"   # the variable's name, never the token
+# interval_secs = 300

@@ -228,7 +228,13 @@ The [inbox guide](deploy/cloudflare/README.md) covers what the inbox stores and 
 
 ### The hosted app
 
-Connect icy to [app.icy.run](https://app.icy.run) and answer there. The [approvals guide](https://icy.run/docs/approvals/) has the steps.
+[app.icy.run](https://app.icy.run) is the dashboard for the managed icy service. It is **invite-only**: sign-in uses an emailed one-time code, a passkey or a PIN, and you need an account before you can use it. To ask about access, see [Managed icy](https://icy.run/managed/) or email [dev@icy.run](mailto:dev@icy.run).
+
+**Self-hosted `icy` cannot be paired with `app.icy.run` yet.** The managed app has its own local client, which you install from its Local Relay page after signing in. The [approvals guide](https://icy.run/docs/approvals/) covers the hosted channels and says the same. `icy init` writes a `[cloud]` section with `relay_url = "wss://app.icy.run/v1/relay"` and `enabled = false`, and `icy login` defaults to `https://app.icy.run`, but enabling either does not connect self-hosted icy to the hosted app today. A signed-out visit to an `app.icy.run` `pair_url` only shows the generic sign-in page, with no device details until you sign in.
+
+To answer asks with self-hosted icy, use [Telegram](#telegram-with-your-own-bot), [Discord or Slack](#discord-or-slack), or [your own inbox on Cloudflare](#your-own-inbox-on-cloudflare). To pair your own inbox, run `icy login --cloud-url <your inbox address>`, open the `pair_url` it prints, sign in, and check that the browser shows the same `fingerprint` as the terminal before you press **Pair**.
+
+`app.icy.run` is a JavaScript app: a plain `curl` or other non-JS fetch only returns its loading shell, so open it in a browser.
 
 ## Stop everything
 
@@ -335,10 +341,12 @@ Stop icy, then copy `icy.db`, `icy.db-wal` if it's there, `icy.toml` and your `~
 | `icy pin diff` | Compare pinned MCP tool schemas offline against a candidate file ([docs](./docs/pin-diff-replay.md)) |
 | `icy replay` | Replay local audit decisions chronologically, redacted by default ([docs](./docs/pin-diff-replay.md)) |
 | `icy tools size` | Measure pinned or local-file MCP tool schema sizes ([docs](./docs/tools-size.md)) |
-| `icy login` | Create this device's key and a link to pair it with app.icy.run |
+| `icy login` | Create this device's key and a link to pair it with a self-hosted control plane (`--cloud-url`; the default `app.icy.run` is not pairable with self-hosted icy yet) |
 | `icy service install` | Start icy when you log in (systemd or launchd) |
 
 `icy --help` lists the rest.
+
+`icy login` defaults to `https://app.icy.run`, which self-hosted icy can't pair with yet (see [The hosted app](#the-hosted-app)). Pass `--cloud-url` with your own inbox's address.
 
 ## Contributing and security
 
