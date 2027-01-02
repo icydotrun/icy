@@ -53,21 +53,21 @@ jobs:
           fi
           echo "Loaded $line_count secret denylist entries (values redacted)."
 
-      # Gate 1: Secrets & Credentials (SHA-pinned gitleaks; uses .gitleaks.toml when present)
-      - name: Detect optional .gitleaks.toml config
-        id: gitleaks_cfg
-        run: |
-          if [ -f .gitleaks.toml ]; then
-            echo "config=.gitleaks.toml" >> "$GITHUB_OUTPUT"
-          else
-            echo "config=" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Gate 1 — Secrets scan (gitleaks, SHA-pinned)
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+      # Gate 1: Secrets & Credentials (free MIT gitleaks CLI binary, SHA-256 verified; no paid GITLEAKS_LICENSE needed)
+      - name: Gate 1 — Secrets scan (gitleaks CLI, SHA-256 verified)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_CONFIG: ${{ steps.gitleaks_cfg.outputs.config }}
+          V: 8.30.1
+          # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, as published on the v8.30.1 release.
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${V}/gitleaks_${V}_linux_x64.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          if [ -f .gitleaks.toml ]; then
+            "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --verbose --no-banner .
+          else
+            "$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner .
+          fi
 
       # Gates 4, 5 & pattern-agnostic secret denylist (ZERO hardcoded private terms in public script!)
       - name: Gates 4–5 + Secret-Backed Denylist (Public-Safe Script)
